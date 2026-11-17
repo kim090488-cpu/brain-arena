@@ -3,8 +3,6 @@ import { createClient } from "@/lib/supabase/server";
 import { joinRoomById } from "../actions";
 import { RoomClient } from "./RoomClient";
 
-export const instant = false;
-
 type Params = Promise<{ roomId: string }>;
 type SearchParams = Promise<{ error?: string }>;
 

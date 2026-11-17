@@ -2,8 +2,6 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { joinByCode } from "../rooms/actions";
 
-export const instant = false;
-
 type SearchParams = Promise<{ error?: string }>;
 
 type RoomRow = {

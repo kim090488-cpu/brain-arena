@@ -2,7 +2,6 @@ import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { GameClient } from "./GameClient";
 
-export const instant = false;
 export const dynamic = "force-dynamic";
 
 type Params = Promise<{ gameId: string }>;
