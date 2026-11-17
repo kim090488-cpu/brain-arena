@@ -1,4 +1,9 @@
-import { jwtVerify } from "jose";
+import {
+  createRemoteJWKSet,
+  decodeProtectedHeader,
+  jwtVerify,
+  type JWTPayload,
+} from "jose";
 
 export type VerifiedUser = {
   userId: string;
@@ -6,20 +11,57 @@ export type VerifiedUser = {
   exp: number;
 };
 
-/**
- * Supabase access_token(JWT)을 검증한다.
- * Supabase는 HS256 + 프로젝트 JWT secret으로 서명한다.
- */
-export async function verifySupabaseJwt(token: string): Promise<VerifiedUser> {
+let jwksCache: ReturnType<typeof createRemoteJWKSet> | null = null;
+let hsKeyCache: Uint8Array | null = null;
+
+function getJwks() {
+  if (jwksCache) return jwksCache;
+  const url = process.env.SUPABASE_URL;
+  if (!url) {
+    throw new Error(
+      "SUPABASE_URL 가 설정되지 않았습니다 (비대칭 JWT 검증에 필요). server/.env 확인.",
+    );
+  }
+  jwksCache = createRemoteJWKSet(
+    new URL(`${url.replace(/\/$/, "")}/auth/v1/.well-known/jwks.json`),
+  );
+  return jwksCache;
+}
+
+function getHsKey(): Uint8Array {
+  if (hsKeyCache) return hsKeyCache;
   const secret = process.env.SUPABASE_JWT_SECRET;
   if (!secret) {
-    throw new Error("SUPABASE_JWT_SECRET 가 설정되지 않았습니다. server/.env 확인.");
+    throw new Error(
+      "SUPABASE_JWT_SECRET 가 설정되지 않았습니다 (HS256 JWT 검증에 필요). server/.env 확인.",
+    );
   }
+  hsKeyCache = new TextEncoder().encode(secret);
+  return hsKeyCache;
+}
 
-  const key = new TextEncoder().encode(secret);
-  const { payload } = await jwtVerify(token, key, {
-    algorithms: ["HS256"],
-  });
+/**
+ * Supabase access_token(JWT) 검증.
+ *   - HS256 (레거시 대칭): SUPABASE_JWT_SECRET 사용
+ *   - RS256/ES256 (비대칭): SUPABASE_URL 의 JWKS endpoint 사용
+ *
+ * 헤더의 alg를 먼저 읽고 자동 분기한다.
+ */
+export async function verifySupabaseJwt(token: string): Promise<VerifiedUser> {
+  const header = decodeProtectedHeader(token);
+  const alg = header.alg;
+  if (!alg) throw new Error("JWT header 에 alg 누락");
+
+  let payload: JWTPayload;
+  if (alg === "HS256") {
+    const result = await jwtVerify(token, getHsKey(), { algorithms: ["HS256"] });
+    payload = result.payload;
+  } else if (alg === "RS256" || alg === "ES256") {
+    const result = await jwtVerify(token, getJwks(), { algorithms: [alg] });
+    payload = result.payload;
+  } else {
+    throw new Error(`unsupported JWT alg: ${alg}`);
+  }
 
   const userId = payload.sub;
   if (!userId || typeof userId !== "string") {
