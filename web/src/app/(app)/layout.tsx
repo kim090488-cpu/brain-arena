@@ -1,11 +1,12 @@
 import { redirect } from "next/navigation";
-import { connection } from "next/server";
 import { getCurrentUser } from "@/lib/supabase/user";
 import { AppHeader } from "@/components/AppHeader";
 
+// (app) 그룹 전체가 쿠키 기반 인증이라 PPR 프리렌더 불가.
+// Next.js 16: instant=false → 블로킹 라우트로 처리.
+export const instant = false;
+
 export default async function AppLayout({ children }: LayoutProps<"/">) {
-  // (app) 그룹은 전부 로그인 쿠키 기반이라 동적 렌더로 강제.
-  await connection();
   const current = await getCurrentUser();
   if (!current) {
     redirect("/auth/login");

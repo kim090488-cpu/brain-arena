@@ -1,7 +1,8 @@
 import Link from "next/link";
-import { connection } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { joinByCode } from "../rooms/actions";
+
+export const instant = false;
 
 type SearchParams = Promise<{ error?: string }>;
 
@@ -17,7 +18,6 @@ type RoomRow = {
 };
 
 export default async function LobbyPage(props: { searchParams: SearchParams }) {
-  await connection();
   const { error } = await props.searchParams;
   const supabase = await createClient();
 

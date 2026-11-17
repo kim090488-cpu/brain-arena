@@ -1,8 +1,9 @@
 import { notFound, redirect } from "next/navigation";
-import { connection } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { joinRoomById } from "../actions";
 import { RoomClient } from "./RoomClient";
+
+export const instant = false;
 
 type Params = Promise<{ roomId: string }>;
 type SearchParams = Promise<{ error?: string }>;
@@ -29,7 +30,6 @@ export default async function RoomPage(props: {
   params: Params;
   searchParams: SearchParams;
 }) {
-  await connection();
   const { roomId } = await props.params;
   const { error: searchError } = await props.searchParams;
   const supabase = await createClient();

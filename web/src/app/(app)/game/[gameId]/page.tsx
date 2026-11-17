@@ -1,14 +1,12 @@
 import { notFound, redirect } from "next/navigation";
-import { connection } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { GameClient } from "./GameClient";
 
-export const dynamic = "force-dynamic";
+export const instant = false;
 
 type Params = Promise<{ gameId: string }>;
 
 export default async function GamePage(props: { params: Params }) {
-  await connection();
   const { gameId } = await props.params;
   const supabase = await createClient();
 

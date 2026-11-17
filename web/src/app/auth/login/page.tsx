@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { signIn } from "../actions";
 
+export const instant = false;
+
 type SearchParams = Promise<{ error?: string }>;
 
 export default async function LoginPage(props: { searchParams: SearchParams }) {

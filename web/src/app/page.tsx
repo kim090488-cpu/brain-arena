@@ -1,11 +1,11 @@
 import Link from "next/link";
-import { connection } from "next/server";
 import { getCurrentUser } from "@/lib/supabase/user";
 import { AppHeader } from "@/components/AppHeader";
 
+// 쿠키 기반 로그인 상태에 따라 UI가 바뀌므로 동적 렌더.
+export const instant = false;
+
 export default async function Home() {
-  // 쿠키 기반 로그인 상태에 따라 UI가 바뀌므로 동적 렌더 강제.
-  await connection();
   const current = await getCurrentUser();
   const isAuthed = !!current;
 
