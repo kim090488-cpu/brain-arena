@@ -207,8 +207,8 @@ export class GameRoom extends Room<GameState> {
     }
 
     const now = Date.now();
-    this.state.turnStartedAt = BigInt(now);
-    this.state.turnDeadline = BigInt(now + TURN_SECONDS * 1000);
+    this.state.turnStartedAt = now;
+    this.state.turnDeadline = now + TURN_SECONDS * 1000;
 
     this.broadcast("turn_started", {
       userId,

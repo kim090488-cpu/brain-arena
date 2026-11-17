@@ -33,8 +33,8 @@ export class BoardCell extends Schema {
 export class MinigameSession extends Schema {
   @type("string") id = "";
   @type("string") type = "";                         // deduction / memory / math / pattern / logic
-  @type("uint64") startedAt = 0n;                    // epoch ms
-  @type("uint64") deadline = 0n;                     // epoch ms
+  @type("float64") startedAt = 0;                    // epoch ms
+  @type("float64") deadline = 0;                     // epoch ms
   @type(["string"]) participants = new ArraySchema<string>(); // userId 배열
 }
 
@@ -58,8 +58,10 @@ export class GameState extends Schema {
   @type("uint16") maxRound = 20;
   @type("uint8") currentPlayerIdx = 0;
 
-  @type("uint64") turnStartedAt = 0n;
-  @type("uint64") turnDeadline = 0n;
+  // epoch ms — int53 범위 안이라 float64로 충분. uint64(BigInt)로 하면
+  // Colyseus 디코딩 쪽에서 "Cannot convert BigInt to number" 터짐.
+  @type("float64") turnStartedAt = 0;
+  @type("float64") turnDeadline = 0;
 
   /** userId → PlayerState. 접속 세션이 아니라 유저 단위로 관리(재접속 대비). */
   @type({ map: PlayerState }) players = new MapSchema<PlayerState>();
