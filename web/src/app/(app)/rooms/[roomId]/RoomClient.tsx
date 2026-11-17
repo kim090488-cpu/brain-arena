@@ -1,0 +1,243 @@
+"use client";
+
+import { useEffect, useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
+import { createClient } from "@/lib/supabase/client";
+import { leaveRoom, toggleReady } from "../actions";
+import type { RoomInfo, RoomPlayerRow } from "./page";
+
+type Props = {
+  room: RoomInfo;
+  initialPlayers: RoomPlayerRow[];
+  currentUserId: string;
+};
+
+export function RoomClient({ room, initialPlayers, currentUserId }: Props) {
+  const router = useRouter();
+  const [players, setPlayers] = useState<RoomPlayerRow[]>(initialPlayers);
+  const [copied, setCopied] = useState(false);
+  const [pending, startTransition] = useTransition();
+
+  const me = players.find((p) => p.user_id === currentUserId);
+  const isHost = room.host_id === currentUserId;
+  const allReady =
+    players.length >= 2 && players.every((p) => p.is_ready || p.user_id === room.host_id);
+
+  // Realtime 구독: room_players 변경 감지
+  useEffect(() => {
+    const supabase = createClient();
+    const channel = supabase
+      .channel(`room:${room.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_players",
+          filter: `room_id=eq.${room.id}`,
+        },
+        async () => {
+          // 변경 발생 시 최신 목록 다시 로드 (join된 profile 포함을 위해)
+          const { data: raw } = await supabase
+            .from("room_players")
+            .select(
+              `room_id, user_id, seat_index, is_ready, joined_at,
+               profile:profiles!room_players_user_id_fkey(username, avatar_url, level)`,
+            )
+            .eq("room_id", room.id)
+            .order("seat_index", { ascending: true });
+          setPlayers((raw as unknown as RoomPlayerRow[] | null) ?? []);
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "rooms",
+          filter: `id=eq.${room.id}`,
+        },
+        (payload) => {
+          const next = payload.new as { status: string };
+          if (next.status === "in_game") {
+            // Phase 3에서 /game/[gameId]로 라우팅. 지금은 로비 복귀.
+            router.push("/lobby?error=" + encodeURIComponent("게임 시작 기능은 Phase 3에서 제공됩니다."));
+          }
+        },
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [room.id, router]);
+
+  const handleToggleReady = () => {
+    if (!me) return;
+    startTransition(async () => {
+      await toggleReady(room.id, !me.is_ready);
+    });
+  };
+
+  const handleLeave = () => {
+    if (!confirm("정말 방에서 나가시겠습니까?")) return;
+    startTransition(async () => {
+      await leaveRoom(room.id);
+    });
+  };
+
+  const handleStart = () => {
+    alert("게임 시작은 Phase 3 (보드 + 턴 엔진) 에서 구현됩니다.");
+  };
+
+  const copyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(room.code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      alert("코드 복사에 실패했습니다: " + room.code);
+    }
+  };
+
+  // seat_index 기준으로 채워진 슬롯 + 빈 슬롯 렌더
+  const slots = Array.from({ length: room.max_players }, (_, idx) => {
+    return players.find((p) => p.seat_index === idx) ?? null;
+  });
+
+  return (
+    <div className="mx-auto w-full max-w-5xl flex-1 px-6 py-8">
+      {/* 헤더 */}
+      <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold text-zinc-50">{room.name}</h1>
+          <p className="mt-1 text-sm text-zinc-400">
+            {players.length} / {room.max_players} 명 대기 중
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 rounded-md border border-white/10 bg-zinc-900/40 px-3 py-2">
+            <span className="text-xs text-zinc-400">초대 코드</span>
+            <code className="font-mono text-base tracking-widest text-cyan-300">{room.code}</code>
+            <button
+              type="button"
+              onClick={copyCode}
+              className="rounded bg-white/10 px-2 py-0.5 text-xs text-zinc-200 hover:bg-white/20"
+            >
+              {copied ? "복사됨" : "복사"}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 참가자 슬롯 */}
+      <ul className="mb-8 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {slots.map((player, idx) => {
+          if (!player) {
+            return (
+              <li
+                key={idx}
+                className="flex h-24 items-center justify-center rounded-xl border border-dashed border-white/10 text-sm text-zinc-500"
+              >
+                빈 자리
+              </li>
+            );
+          }
+          const isMe = player.user_id === currentUserId;
+          const playerIsHost = player.user_id === room.host_id;
+          return (
+            <li
+              key={player.user_id}
+              className={`flex h-24 items-center justify-between rounded-xl border p-4 transition ${
+                isMe
+                  ? "border-cyan-400/50 bg-cyan-500/5"
+                  : "border-white/10 bg-zinc-900/40"
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-sm font-medium text-zinc-200">
+                  {player.profile?.username?.slice(0, 2).toUpperCase() ?? "??"}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-zinc-50">
+                      {player.profile?.username ?? "unknown"}
+                    </span>
+                    {playerIsHost && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                        방장
+                      </span>
+                    )}
+                    {isMe && (
+                      <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300">
+                        나
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-zinc-400">Lv.{player.profile?.level ?? 1}</div>
+                </div>
+              </div>
+              <div
+                className={`rounded-full px-3 py-1 text-xs font-medium ${
+                  playerIsHost
+                    ? "bg-amber-500/20 text-amber-300"
+                    : player.is_ready
+                      ? "bg-green-500/20 text-green-300"
+                      : "bg-white/5 text-zinc-400"
+                }`}
+              >
+                {playerIsHost ? "방장" : player.is_ready ? "준비 완료" : "대기 중"}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      {/* 액션 버튼 */}
+      <div className="flex flex-wrap justify-between gap-3 border-t border-white/5 pt-6">
+        <button
+          type="button"
+          onClick={handleLeave}
+          disabled={pending}
+          className="rounded-md border border-white/10 px-4 py-2 text-sm text-zinc-300 transition hover:bg-white/5 disabled:opacity-50"
+        >
+          방 나가기
+        </button>
+
+        <div className="flex gap-2">
+          {!isHost && (
+            <button
+              type="button"
+              onClick={handleToggleReady}
+              disabled={pending}
+              className={`rounded-md px-5 py-2 text-sm font-semibold transition disabled:opacity-50 ${
+                me?.is_ready
+                  ? "bg-white/10 text-zinc-200 hover:bg-white/20"
+                  : "bg-cyan-500 text-black hover:bg-cyan-400"
+              }`}
+            >
+              {me?.is_ready ? "준비 취소" : "준비 완료"}
+            </button>
+          )}
+          {isHost && (
+            <button
+              type="button"
+              onClick={handleStart}
+              disabled={!allReady || pending}
+              className="rounded-md bg-cyan-500 px-5 py-2 text-sm font-semibold text-black transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-zinc-500"
+              title={allReady ? "" : "모든 참가자가 준비해야 시작할 수 있습니다"}
+            >
+              게임 시작
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isHost && !allReady && (
+        <p className="mt-3 text-right text-xs text-zinc-500">
+          최소 2명 이상, 전원 준비 완료 상태에서 게임을 시작할 수 있습니다.
+        </p>
+      )}
+    </div>
+  );
+}
