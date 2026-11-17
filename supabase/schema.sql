@@ -255,10 +255,13 @@ create policy "room_players delete self or host" on public.room_players
   );
 
 -- games: 자기 관련 row만 SELECT, 쓰기는 service_role 전용 (게임 서버)
+-- 참가자는 player_order 에 자기 uid 포함 시 조회 가능 (게임 중),
+-- 종료 후엔 game_results 조회로도 접근 가능.
 drop policy if exists "games select mine" on public.games;
 create policy "games select mine" on public.games
   for select using (
-    exists (
+    games.player_order ? auth.uid()::text
+    or exists (
       select 1 from public.game_results gr
       where gr.game_id = games.id and gr.user_id = auth.uid()
     )
@@ -269,13 +272,20 @@ drop policy if exists "game_results select mine" on public.game_results;
 create policy "game_results select mine" on public.game_results
   for select using (auth.uid() = user_id);
 
--- minigame_logs: 자기 게임에 포함된 로그만 SELECT, 쓰기는 service_role 전용
+-- minigame_logs: 자기 게임 로그만 SELECT (games 정책과 동일 조건).
 drop policy if exists "minigame_logs select mine" on public.minigame_logs;
 create policy "minigame_logs select mine" on public.minigame_logs
   for select using (
     exists (
-      select 1 from public.game_results gr
-      where gr.game_id = minigame_logs.game_id and gr.user_id = auth.uid()
+      select 1 from public.games g
+      where g.id = minigame_logs.game_id
+        and (
+          g.player_order ? auth.uid()::text
+          or exists (
+            select 1 from public.game_results gr
+            where gr.game_id = g.id and gr.user_id = auth.uid()
+          )
+        )
     )
   );
 
