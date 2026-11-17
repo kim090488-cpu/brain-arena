@@ -117,8 +117,8 @@ export async function joinRoomById(roomId: string) {
 
   if (error) return { ok: false as const, error: error.message };
 
-  revalidatePath(`/rooms/${roomId}`);
-  revalidatePath("/lobby");
+  // revalidatePath는 호출자(서버 액션/redirect 측)가 처리한다.
+  // 서버 컴포넌트 렌더 중(RoomPage의 자동 참가)에 호출되면 Next.js 16이 거부.
   return { ok: true as const };
 }
 
