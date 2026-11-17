@@ -3,20 +3,22 @@
 import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
-import { leaveRoom, toggleReady } from "../actions";
+import { leaveRoom, startGame, toggleReady } from "../actions";
 import type { RoomInfo, RoomPlayerRow } from "./page";
 
 type Props = {
   room: RoomInfo;
   initialPlayers: RoomPlayerRow[];
   currentUserId: string;
+  initialError?: string | null;
 };
 
-export function RoomClient({ room, initialPlayers, currentUserId }: Props) {
+export function RoomClient({ room, initialPlayers, currentUserId, initialError }: Props) {
   const router = useRouter();
   const [players, setPlayers] = useState<RoomPlayerRow[]>(initialPlayers);
   const [copied, setCopied] = useState(false);
   const [pending, startTransition] = useTransition();
+  const [error, setError] = useState<string | null>(initialError ?? null);
 
   const me = players.find((p) => p.user_id === currentUserId);
   const isHost = room.host_id === currentUserId;
@@ -57,11 +59,22 @@ export function RoomClient({ room, initialPlayers, currentUserId }: Props) {
           table: "rooms",
           filter: `id=eq.${room.id}`,
         },
-        (payload) => {
+        async (payload) => {
           const next = payload.new as { status: string };
-          if (next.status === "in_game") {
-            // Phase 3에서 /game/[gameId]로 라우팅. 지금은 로비 복귀.
-            router.push("/lobby?error=" + encodeURIComponent("게임 시작 기능은 Phase 3에서 제공됩니다."));
+          if (next.status !== "in_game") return;
+
+          // games row에서 이 방의 최신 game id를 조회해 이동
+          const { data: game } = await supabase
+            .from("games")
+            .select("id")
+            .eq("room_id", room.id)
+            .is("ended_at", null)
+            .order("started_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+
+          if (game?.id) {
+            router.push(`/game/${game.id}`);
           }
         },
       )
@@ -87,7 +100,9 @@ export function RoomClient({ room, initialPlayers, currentUserId }: Props) {
   };
 
   const handleStart = () => {
-    alert("게임 시작은 Phase 3 (보드 + 턴 엔진) 에서 구현됩니다.");
+    startTransition(async () => {
+      await startGame(room.id);
+    });
   };
 
   const copyCode = async () => {
@@ -237,6 +252,19 @@ export function RoomClient({ room, initialPlayers, currentUserId }: Props) {
         <p className="mt-3 text-right text-xs text-zinc-500">
           최소 2명 이상, 전원 준비 완료 상태에서 게임을 시작할 수 있습니다.
         </p>
+      )}
+
+      {error && (
+        <div className="mt-4 flex items-start justify-between gap-3 rounded-md bg-red-500/10 px-3 py-2 text-sm text-red-300">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-xs text-red-200 hover:text-red-100"
+          >
+            닫기
+          </button>
+        </div>
       )}
     </div>
   );

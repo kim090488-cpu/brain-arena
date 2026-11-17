@@ -3,6 +3,8 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import { getServiceClient } from "@/lib/supabase/service";
+import { generateBoard } from "@/lib/game/board";
 
 type CreateRoomInput = {
   name: string;
@@ -209,4 +211,94 @@ export async function toggleReady(roomId: string, ready: boolean) {
     .eq("user_id", user.id);
 
   revalidatePath(`/rooms/${roomId}`);
+}
+
+/**
+ * 방장이 호출. 다음을 원자에 가깝게 수행한다:
+ *   1) 방이 waiting 상태이고 내가 host인지 검증
+ *   2) 참가자 2명 이상, 방장 제외 전원 ready인지 검증
+ *   3) games row 생성 (board_layout 셔플, player_order는 seat_index 순)
+ *   4) rooms.status='in_game', started_at=now()
+ *   5) /game/[gameId] 로 리다이렉트
+ *
+ * RLS: games 쓰기는 service_role 전용이므로 service client 사용.
+ */
+export async function startGame(roomId: string) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) redirect("/auth/login");
+
+  // 1) 방 상태 확인
+  const { data: room, error: roomErr } = await supabase
+    .from("rooms")
+    .select("id, host_id, status, max_players")
+    .eq("id", roomId)
+    .maybeSingle();
+
+  if (roomErr || !room) {
+    redirect("/lobby?error=" + encodeURIComponent("방을 찾을 수 없습니다."));
+  }
+  if (room.host_id !== user.id) {
+    redirect(`/rooms/${roomId}?error=` + encodeURIComponent("방장만 시작할 수 있습니다."));
+  }
+  if (room.status !== "waiting") {
+    redirect(`/rooms/${roomId}?error=` + encodeURIComponent("이미 시작된 방입니다."));
+  }
+
+  // 2) 참가자 로드 (seat_index 순)
+  const { data: players } = await supabase
+    .from("room_players")
+    .select("user_id, seat_index, is_ready")
+    .eq("room_id", roomId)
+    .order("seat_index", { ascending: true });
+
+  if (!players || players.length < 2) {
+    redirect(`/rooms/${roomId}?error=` + encodeURIComponent("최소 2명이 필요합니다."));
+  }
+
+  const allReady = players.every((p) => p.is_ready || p.user_id === room.host_id);
+  if (!allReady) {
+    redirect(`/rooms/${roomId}?error=` + encodeURIComponent("모두 준비해야 시작할 수 있습니다."));
+  }
+
+  // 3) 보드 생성 + games insert (service_role)
+  const board = generateBoard();
+  const playerOrder = players.map((p) => p.user_id);
+
+  const service = getServiceClient();
+  const { data: game, error: gameErr } = await service
+    .from("games")
+    .insert({
+      room_id: roomId,
+      mode: "classic",
+      board_layout: board,
+      player_order: playerOrder,
+    })
+    .select("id")
+    .single();
+
+  if (gameErr || !game) {
+    redirect(
+      `/rooms/${roomId}?error=` +
+        encodeURIComponent(gameErr?.message ?? "게임 생성에 실패했습니다."),
+    );
+  }
+
+  // 4) rooms 상태 전환
+  const { error: updErr } = await service
+    .from("rooms")
+    .update({ status: "in_game", started_at: new Date().toISOString() })
+    .eq("id", roomId);
+
+  if (updErr) {
+    // 실패 시 games row 롤백 시도
+    await service.from("games").delete().eq("id", game.id);
+    redirect(`/rooms/${roomId}?error=` + encodeURIComponent(updErr.message));
+  }
+
+  revalidatePath(`/rooms/${roomId}`);
+  revalidatePath("/lobby");
+  redirect(`/game/${game.id}`);
 }

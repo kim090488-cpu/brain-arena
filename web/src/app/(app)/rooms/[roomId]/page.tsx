@@ -6,6 +6,7 @@ import { RoomClient } from "./RoomClient";
 export const instant = false;
 
 type Params = Promise<{ roomId: string }>;
+type SearchParams = Promise<{ error?: string }>;
 
 export type RoomInfo = {
   id: string;
@@ -25,8 +26,12 @@ export type RoomPlayerRow = {
   profile: { username: string; avatar_url: string | null; level: number } | null;
 };
 
-export default async function RoomPage(props: { params: Params }) {
+export default async function RoomPage(props: {
+  params: Params;
+  searchParams: SearchParams;
+}) {
   const { roomId } = await props.params;
+  const { error: searchError } = await props.searchParams;
   const supabase = await createClient();
 
   const {
@@ -64,5 +69,12 @@ export default async function RoomPage(props: { params: Params }) {
 
   const players = (rawPlayers as unknown as RoomPlayerRow[] | null) ?? [];
 
-  return <RoomClient room={room} initialPlayers={players} currentUserId={user.id} />;
+  return (
+    <RoomClient
+      room={room}
+      initialPlayers={players}
+      currentUserId={user.id}
+      initialError={searchError ?? null}
+    />
+  );
 }
