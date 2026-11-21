@@ -2,7 +2,7 @@ import Link from "next/link";
 import { signOut } from "@/app/auth/actions";
 import type { Profile } from "@/lib/supabase/user";
 
-const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME ?? "Brain Arena";
+const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME ?? "배플 주식게임";
 
 type Props = {
   profile?: Profile | null;
@@ -22,22 +22,28 @@ export function AppHeader({ profile, email }: Props) {
         )}
       </Link>
 
-      <nav className="flex items-center gap-3 text-sm">
+      <nav className="flex items-center gap-2 text-sm sm:gap-3">
+        <Link
+          href="/ranking"
+          className="rounded-md px-2 py-1.5 text-zinc-300 transition hover:bg-white/5 sm:px-3"
+        >
+          랭킹
+        </Link>
         {isAuthed ? (
           <>
             <Link
               href="/lobby"
-              className="rounded-md px-3 py-1.5 text-zinc-300 transition hover:bg-white/5"
+              className="rounded-md px-2 py-1.5 text-zinc-300 transition hover:bg-white/5 sm:px-3"
             >
               로비
             </Link>
-            <span className="rounded-md bg-white/5 px-3 py-1.5 text-zinc-200">
+            <span className="hidden rounded-md bg-white/5 px-3 py-1.5 text-zinc-200 sm:inline">
               {profile?.username ?? email}
             </span>
             <form action={signOut}>
               <button
                 type="submit"
-                className="rounded-md border border-white/10 px-3 py-1.5 text-zinc-200 transition hover:bg-white/5"
+                className="rounded-md border border-white/10 px-2 py-1.5 text-zinc-200 transition hover:bg-white/5 sm:px-3"
               >
                 로그아웃
               </button>
@@ -47,13 +53,13 @@ export function AppHeader({ profile, email }: Props) {
           <>
             <Link
               href="/auth/login"
-              className="rounded-md border border-white/10 px-3 py-1.5 text-zinc-200 transition hover:bg-white/5"
+              className="rounded-md border border-white/10 px-2 py-1.5 text-zinc-200 transition hover:bg-white/5 sm:px-3"
             >
               로그인
             </Link>
             <Link
               href="/auth/signup"
-              className="rounded-md bg-cyan-500 px-3 py-1.5 font-medium text-black transition hover:bg-cyan-400"
+              className="rounded-md bg-cyan-500 px-2 py-1.5 font-medium text-black transition hover:bg-cyan-400 sm:px-3"
             >
               회원가입
             </Link>

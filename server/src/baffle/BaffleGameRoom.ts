@@ -205,15 +205,22 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     if (!p) return;
 
     p.connected = false;
-    console.log(`[baffle:${this.roomId}] leave ${userId} consented=${consented}`);
+    console.log(
+      `[baffle:${this.roomId}] leave ${p.nickname}(${userId.slice(0, 8)}) consented=${consented}`,
+    );
     if (consented) return;
 
     try {
       await this.allowReconnection(client, 60);
       const q = this.state.players.get(userId);
       if (q) q.connected = true;
+      console.log(`[baffle:${this.roomId}] reconnected ${p.nickname}`);
     } catch {
-      console.log(`[baffle:${this.roomId}] reconnection timeout ${userId}`);
+      console.log(
+        `[baffle:${this.roomId}] reconnection timeout ${p.nickname} — 끝까지 자리 유지, 거래 참여 X`,
+      );
+      // connected=false 유지. 라운드는 계속 진행되고 이 플레이어는 거래 못 함.
+      // 20라운드 완주 시 persistEnd가 이 플레이어도 포함해 영속화함.
     }
   }
 
