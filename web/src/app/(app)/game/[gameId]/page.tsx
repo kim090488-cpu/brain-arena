@@ -1,7 +1,15 @@
 import { notFound, redirect } from "next/navigation";
 import { connection } from "next/server";
+import dynamic from "next/dynamic";
 import { createClient } from "@/lib/supabase/server";
-import { GameClient } from "./GameClient";
+
+// GameClient는 colyseus.js를 import하는데, Next.js SSR 중에 Node 환경에서
+// 평가되면 "Node.js detected but native WebSocket not found" 경고가 뜬다.
+// 브라우저에서만 돌리면 되므로 ssr:false로 동적 로드.
+const GameClient = dynamic(
+  () => import("./GameClient").then((m) => m.GameClient),
+  { ssr: false },
+);
 
 export const instant = false;
 
