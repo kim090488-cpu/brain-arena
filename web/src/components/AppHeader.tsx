@@ -37,6 +37,12 @@ export function AppHeader({ profile, email }: Props) {
             >
               로비
             </Link>
+            <Link
+              href="/history"
+              className="rounded-md px-2 py-1.5 text-zinc-300 transition hover:bg-white/5 sm:px-3"
+            >
+              전적
+            </Link>
             <span className="hidden rounded-md bg-white/5 px-3 py-1.5 text-zinc-200 sm:inline">
               {profile?.username ?? email}
             </span>
