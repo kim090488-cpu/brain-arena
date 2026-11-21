@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
-import { HintPanel, type RuleTemplate } from "./HintPanel";
+import { type RuleTemplate } from "./HintPanel";
+import { StockCard } from "./StockCard";
 
 /**
  * Phase 3-b 뼈대.
@@ -76,6 +77,9 @@ export function GameClient({
   const [now, setNow] = useState<number>(() => Date.now());
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [templates, setTemplates] = useState<RuleTemplate[]>([]);
+  const [priceHistory, setPriceHistory] = useState<Record<string, number[]>>(() =>
+    initialPriceHistory(),
+  );
   const roomRef = useRef<Room | null>(null);
   const logIdRef = useRef(0);
 
@@ -187,11 +191,24 @@ export function GameClient({
 
         room.onMessage(
           "round_ended",
-          (msg: { round: number; newHints?: string[] }) => {
+          (msg: {
+            round: number;
+            newHints?: string[];
+            endingPrices?: Record<string, number>;
+          }) => {
             pushLog(
               `라운드 ${msg.round} 종료${msg.newHints?.length ? ` · 힌트 +${msg.newHints.length}` : ""}`,
               "info",
             );
+            if (msg.endingPrices) {
+              setPriceHistory((prev) => {
+                const next = { ...prev };
+                for (const [sym, price] of Object.entries(msg.endingPrices!)) {
+                  next[sym] = [...(prev[sym] ?? [INITIAL_PRICE]), price];
+                }
+                return next;
+              });
+            }
           },
         );
 
@@ -312,7 +329,12 @@ export function GameClient({
               </div>
             )}
 
-            <SymbolTable symbols={state.symbols} />
+            <StockGrid
+              symbols={state.symbols}
+              templates={templates}
+              revealedIds={new Set(state.revealedHintIds)}
+              priceHistory={priceHistory}
+            />
             <TradePanel
               symbols={state.symbols}
               me={me ?? null}
@@ -324,10 +346,6 @@ export function GameClient({
           <aside className="space-y-4">
             <MyPanel me={me ?? null} />
             <MyHoldings me={me ?? null} symbols={state.symbols} />
-            <HintPanel
-              templates={templates}
-              revealedIds={new Set(state.revealedHintIds)}
-            />
             <PlayerList players={state.players} currentUserId={currentUserId} />
             <LogPanel logs={logs} />
           </aside>
@@ -348,36 +366,52 @@ function ConnectionBadge({ status }: { status: ConnStatus }) {
   return <span className={`rounded-full px-3 py-1 text-xs font-medium ${cls}`}>{label}</span>;
 }
 
-function SymbolTable({ symbols }: { symbols: SymbolView[] }) {
+// ---------- 종목 카드 그리드 ----------
+
+const INITIAL_PRICE = 100;
+const SYMBOL_IDS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
+
+function initialPriceHistory(): Record<string, number[]> {
+  const r: Record<string, number[]> = {};
+  for (const s of SYMBOL_IDS) r[s] = [INITIAL_PRICE];
+  return r;
+}
+
+function StockGrid({
+  symbols,
+  templates,
+  revealedIds,
+  priceHistory,
+}: {
+  symbols: SymbolView[];
+  templates: RuleTemplate[];
+  revealedIds: Set<string>;
+  priceHistory: Record<string, number[]>;
+}) {
+  const byTarget = new Map<string, { rise?: RuleTemplate; fall?: RuleTemplate }>();
+  for (const t of templates) {
+    const slot = byTarget.get(t.target) ?? {};
+    if (t.trigger === "rise") slot.rise = t;
+    else slot.fall = t;
+    byTarget.set(t.target, slot);
+  }
+
+  // symbols 배열 순서가 A~H로 정렬됐다고 가정
   return (
-    <div className="overflow-hidden rounded-xl border border-white/10 bg-zinc-900/40">
-      <table className="w-full text-sm">
-        <thead className="bg-white/5 text-xs uppercase tracking-wider text-zinc-400">
-          <tr>
-            <th className="px-3 py-2 text-left">종목</th>
-            <th className="px-3 py-2 text-right">현재가</th>
-            <th className="px-3 py-2 text-right">전라운드</th>
-            <th className="px-3 py-2 text-right">변동</th>
-          </tr>
-        </thead>
-        <tbody>
-          {symbols.map((s) => {
-            const deltaCls =
-              s.rose ? "text-red-400" : s.fell ? "text-blue-400" : "text-zinc-400";
-            return (
-              <tr key={s.symbol} className="border-t border-white/5">
-                <td className="px-3 py-2 font-semibold text-zinc-100">{s.symbol}</td>
-                <td className="px-3 py-2 text-right font-mono text-zinc-100">{s.price}</td>
-                <td className="px-3 py-2 text-right font-mono text-zinc-500">{s.prevPrice}</td>
-                <td className={`px-3 py-2 text-right font-mono ${deltaCls}`}>
-                  {s.rose ? "▲" : s.fell ? "▼" : "—"}
-                  {s.lastDeltaPct !== 0 ? ` ${s.lastDeltaPct > 0 ? "+" : ""}${s.lastDeltaPct}%` : ""}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+    <div className="grid gap-3 sm:grid-cols-2">
+      {symbols.map((sym) => {
+        const slot = byTarget.get(sym.symbol) ?? {};
+        return (
+          <StockCard
+            key={sym.symbol}
+            symbol={sym}
+            history={priceHistory[sym.symbol] ?? [INITIAL_PRICE]}
+            rise={slot.rise}
+            fall={slot.fall}
+            revealedIds={revealedIds}
+          />
+        );
+      })}
     </div>
   );
 }
