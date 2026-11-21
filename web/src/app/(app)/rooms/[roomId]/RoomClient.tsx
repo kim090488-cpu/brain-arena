@@ -25,9 +25,9 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
   const allReady =
     players.length >= 2 && players.every((p) => p.is_ready || p.user_id === room.host_id);
 
-  // Realtime 구독: room_players 변경 감지
-  //   - UPDATE/DELETE는 payload로 즉시 patch (레이스 없음)
-  //   - INSERT만 전체 재쿼리 (신규 참가자의 profile JOIN이 필요하므로)
+  // Realtime 구독: room_players 변경 감지.
+  //   - 이벤트 수신 시 전체 재쿼리 (profile JOIN 포함, payload PK 신뢰 안 함)
+  //   - revalidatePath와의 레이스는 toggleReady 쪽에서 제거함
   useEffect(() => {
     const supabase = createClient();
     const reloadAll = async () => {
@@ -47,50 +47,13 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
       .on(
         "postgres_changes",
         {
-          event: "INSERT",
+          event: "*",
           schema: "public",
           table: "room_players",
           filter: `room_id=eq.${room.id}`,
         },
         () => {
           void reloadAll();
-        },
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "room_players",
-          filter: `room_id=eq.${room.id}`,
-        },
-        (payload) => {
-          const next = payload.new as Partial<RoomPlayerRow> & { user_id: string };
-          setPlayers((prev) =>
-            prev.map((p) =>
-              p.user_id === next.user_id
-                ? {
-                    ...p,
-                    is_ready: next.is_ready ?? p.is_ready,
-                    seat_index: next.seat_index ?? p.seat_index,
-                  }
-                : p,
-            ),
-          );
-        },
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "DELETE",
-          schema: "public",
-          table: "room_players",
-          filter: `room_id=eq.${room.id}`,
-        },
-        (payload) => {
-          const old = payload.old as { user_id?: string };
-          if (!old.user_id) return;
-          setPlayers((prev) => prev.filter((p) => p.user_id !== old.user_id));
         },
       )
       .on(
@@ -105,9 +68,9 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
           const next = payload.new as { status: string };
           if (next.status !== "in_game") return;
 
-          // games row에서 이 방의 최신 game id를 조회해 이동
-          const { data: game } = await supabase
-            .from("games")
+          // game_sessions에서 이 방의 최신 session id를 조회해 이동
+          const { data: session } = await supabase
+            .from("game_sessions")
             .select("id")
             .eq("room_id", room.id)
             .is("ended_at", null)
@@ -115,8 +78,8 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
             .limit(1)
             .maybeSingle();
 
-          if (game?.id) {
-            router.push(`/game/${game.id}`);
+          if (session?.id) {
+            router.push(`/game/${session.id}`);
           }
         },
       )

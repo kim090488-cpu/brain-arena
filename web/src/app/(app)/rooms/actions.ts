@@ -4,7 +4,6 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getServiceClient } from "@/lib/supabase/service";
-import { generateBoard } from "@/lib/game/board";
 
 type CreateRoomInput = {
   name: string;
@@ -210,18 +209,19 @@ export async function toggleReady(roomId: string, ready: boolean) {
     .eq("room_id", roomId)
     .eq("user_id", user.id);
 
-  revalidatePath(`/rooms/${roomId}`);
+  // UI 반영은 Supabase Realtime이 담당. revalidatePath는 레이스 유발하므로 제거.
 }
 
 /**
  * 방장이 호출. 다음을 원자에 가깝게 수행한다:
  *   1) 방이 waiting 상태이고 내가 host인지 검증
  *   2) 참가자 2명 이상, 방장 제외 전원 ready인지 검증
- *   3) games row 생성 (board_layout 셔플, player_order는 seat_index 순)
+ *   3) game_sessions row 생성 (game_type='baffle_v1', player_order는 seat_index 순)
  *   4) rooms.status='in_game', started_at=now()
- *   5) /game/[gameId] 로 리다이렉트
+ *   5) /game/[sessionId] 로 리다이렉트
  *
- * RLS: games 쓰기는 service_role 전용이므로 service client 사용.
+ * RLS: game_sessions 쓰기는 service_role 전용이므로 service client 사용.
+ * 실제 게임 규칙(stock_game_rules) 생성은 서버(BaffleGameRoom)의 onCreate에서 Phase 4 구현.
  */
 export async function startGame(roomId: string) {
   const supabase = await createClient();
@@ -263,26 +263,23 @@ export async function startGame(roomId: string) {
     redirect(`/rooms/${roomId}?error=` + encodeURIComponent("모두 준비해야 시작할 수 있습니다."));
   }
 
-  // 3) 보드 생성 + games insert (service_role)
-  const board = generateBoard();
+  // 3) game_sessions insert (service_role)
   const playerOrder = players.map((p) => p.user_id);
-
   const service = getServiceClient();
-  const { data: game, error: gameErr } = await service
-    .from("games")
+  const { data: session, error: sessionErr } = await service
+    .from("game_sessions")
     .insert({
       room_id: roomId,
-      mode: "classic",
-      board_layout: board,
+      game_type: "baffle_v1",
       player_order: playerOrder,
     })
     .select("id")
     .single();
 
-  if (gameErr || !game) {
+  if (sessionErr || !session) {
     redirect(
       `/rooms/${roomId}?error=` +
-        encodeURIComponent(gameErr?.message ?? "게임 생성에 실패했습니다."),
+        encodeURIComponent(sessionErr?.message ?? "게임 생성에 실패했습니다."),
     );
   }
 
@@ -293,12 +290,11 @@ export async function startGame(roomId: string) {
     .eq("id", roomId);
 
   if (updErr) {
-    // 실패 시 games row 롤백 시도
-    await service.from("games").delete().eq("id", game.id);
+    await service.from("game_sessions").delete().eq("id", session.id);
     redirect(`/rooms/${roomId}?error=` + encodeURIComponent(updErr.message));
   }
 
   revalidatePath(`/rooms/${roomId}`);
   revalidatePath("/lobby");
-  redirect(`/game/${game.id}`);
+  redirect(`/game/${session.id}`);
 }

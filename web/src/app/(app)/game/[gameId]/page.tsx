@@ -17,10 +17,10 @@ export default async function GamePage(props: { params: Params }) {
   } = await supabase.auth.getUser();
   if (!user) redirect("/auth/login");
 
-  // 게임 메타 로드 (RLS: 참가자만 SELECT 가능)
+  // 게임 세션 메타 로드 (RLS: 참가자만 SELECT 가능)
   const { data: game } = await supabase
-    .from("games")
-    .select("id, room_id, mode, player_order, started_at, ended_at")
+    .from("game_sessions")
+    .select("id, room_id, game_type, player_order, started_at, ended_at")
     .eq("id", gameId)
     .maybeSingle();
 
