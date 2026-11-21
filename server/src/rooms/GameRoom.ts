@@ -1,10 +1,14 @@
+import { randomUUID } from "node:crypto";
+import { ArraySchema } from "@colyseus/schema";
 import { Room, Client, Delayed } from "colyseus";
-import { BoardCell, GameState, PlayerState } from "../schema/GameState";
+import { BoardCell, GameState, MinigameSession, PlayerState } from "../schema/GameState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
 import { rollDice } from "../lib/random";
 import { applyCellEffect, addScore, type CellEffect } from "../lib/cells";
 import { persistGameEnd, type RankingEntry } from "../lib/persist";
+import { isKnownMinigameType, getMinigameEngine } from "../minigames/registry";
+import type { MinigameEngine, GradeResult } from "../minigames/types";
 
 type CreateOptions = {
   gameId: string;
@@ -24,6 +28,23 @@ const BOARD_SIZE = 24;
 const TURN_SECONDS = 3;                // 기획서 2.2: 주사위 3초 제한
 const START_PASS_BONUS = 100;          // 기획서 3.3
 const MAX_ROUND_DEFAULT = 20;          // 기획서 2.1
+const POST_TURN_MS = 1500;             // 칸 효과 애니메이션 시간
+const POST_MINIGAME_MS = 1800;         // 미니게임 결과 노출 시간
+
+/**
+ * 진행 중인 미니게임의 서버 전용 런타임. problem/answer는 절대 state에 안 올림.
+ */
+type MinigameRuntime = {
+  sessionId: string;
+  engine: MinigameEngine;
+  problem: unknown;
+  answer: unknown;
+  startedAt: number;
+  deadline: number;
+  participants: string[];
+  submissions: Map<string, { submitted: unknown; elapsedMs: number; grade: GradeResult }>;
+  triggeringPlayerId: string;
+};
 
 /**
  * Phase 4 GameRoom.
@@ -45,6 +66,12 @@ export class GameRoom extends Room<GameState> {
 
   /** 현재 턴 타이머. */
   private turnTimer?: Delayed;
+
+  /** 현재 미니게임 타임아웃 타이머. */
+  private minigameTimer?: Delayed;
+
+  /** 현재 미니게임 런타임(problem/answer 포함, state 바깥). */
+  private minigame?: MinigameRuntime;
 
   /** 게임 루프 중복 시작 방지. */
   private started = false;
@@ -97,6 +124,12 @@ export class GameRoom extends Room<GameState> {
       const userId = this.userIdOf(client);
       if (!userId) return;
       this.handleRollDice(userId, { auto: false });
+    });
+
+    this.onMessage("minigame_answer", (client, payload: { answer: unknown }) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      this.handleMinigameAnswer(userId, payload?.answer);
     });
 
     console.log(
@@ -182,6 +215,7 @@ export class GameRoom extends Room<GameState> {
 
   onDispose() {
     this.clearTurnTimer();
+    this.clearMinigameTimer();
     console.log(`[game:${this.roomId}] disposed gameId=${this.state.gameId}`);
   }
 
@@ -283,8 +317,16 @@ export class GameRoom extends Room<GameState> {
       newScore: player.score,
     });
 
-    // 짧은 간격 후 다음 턴 (이동/효과 애니메이션 시간)
-    this.clock.setTimeout(() => this.advanceTurn(), 1500);
+    // 미니게임 칸이면 바로 미니게임 시작 (advanceTurn은 finishMinigame이 호출).
+    if (effect.kind === "minigame_start" && effect.minigameType) {
+      this.clock.setTimeout(() => {
+        this.startMinigame(effect.minigameType!, userId);
+      }, 600);
+      return;
+    }
+
+    // 그 외 칸은 짧은 간격 후 다음 턴 (이동/효과 애니메이션 시간)
+    this.clock.setTimeout(() => this.advanceTurn(), POST_TURN_MS);
   }
 
   private advanceTurn() {
@@ -324,12 +366,152 @@ export class GameRoom extends Room<GameState> {
   }
 
   // ------------------------------------------------------------
+  // 미니게임
+  // ------------------------------------------------------------
+
+  /**
+   * 단독 미니게임 시작 (PvP/단체는 Phase 6). triggeringPlayerId만 참가자.
+   * phase를 "in_minigame"으로 전환하고 activeMinigame 세팅, minigame_started broadcast.
+   */
+  private startMinigame(type: string, triggeringPlayerId: string) {
+    if (this.state.phase !== "in_turn") {
+      console.warn(`[game:${this.roomId}] startMinigame ignored, phase=${this.state.phase}`);
+      return;
+    }
+    if (!isKnownMinigameType(type)) {
+      console.warn(`[game:${this.roomId}] unknown minigame type: ${type}, skipping`);
+      this.clock.setTimeout(() => this.advanceTurn(), POST_TURN_MS);
+      return;
+    }
+
+    const engine = getMinigameEngine(type);
+    const { problem, answer } = engine.generate();
+    const now = Date.now();
+    const deadline = now + engine.totalMs;
+    const sessionId = randomUUID();
+
+    this.minigame = {
+      sessionId,
+      engine,
+      problem,
+      answer,
+      startedAt: now,
+      deadline,
+      participants: [triggeringPlayerId],
+      submissions: new Map(),
+      triggeringPlayerId,
+    };
+
+    const session = new MinigameSession();
+    session.id = sessionId;
+    session.type = type;
+    session.startedAt = now;
+    session.deadline = deadline;
+    session.participants = new ArraySchema<string>(triggeringPlayerId);
+    this.state.activeMinigame = session;
+    this.state.phase = "in_minigame";
+
+    this.broadcast("minigame_started", {
+      sessionId,
+      type,
+      problem,
+      participants: [triggeringPlayerId],
+      startedAt: now,
+      deadline,
+      totalMs: engine.totalMs,
+    });
+
+    this.minigameTimer = this.clock.setTimeout(() => {
+      this.finishMinigame("timeout");
+    }, engine.totalMs);
+
+    console.log(`[game:${this.roomId}] minigame start type=${type} sid=${sessionId} player=${triggeringPlayerId}`);
+  }
+
+  private handleMinigameAnswer(userId: string, submitted: unknown) {
+    if (this.state.phase !== "in_minigame" || !this.minigame) return;
+    const mg = this.minigame;
+    if (!mg.participants.includes(userId)) return;
+    if (mg.submissions.has(userId)) return;  // 중복 제출 무시
+
+    const now = Date.now();
+    const elapsedMs = Math.max(0, Math.min(now - mg.startedAt, mg.engine.totalMs));
+    const grade = mg.engine.grade(mg.answer, submitted, elapsedMs);
+    mg.submissions.set(userId, { submitted, elapsedMs, grade });
+
+    // 전원 제출 완료 시 즉시 종료
+    if (mg.submissions.size >= mg.participants.length) {
+      this.finishMinigame("all_submitted");
+    }
+  }
+
+  private finishMinigame(cause: "timeout" | "all_submitted") {
+    const mg = this.minigame;
+    if (!mg) return;
+    this.clearMinigameTimer();
+
+    const results = mg.participants.map((uid) => {
+      const sub = mg.submissions.get(uid);
+      const player = this.state.players.get(uid);
+      const nickname = player?.nickname ?? uid.slice(0, 6);
+
+      if (sub) {
+        if (sub.grade.score > 0) addScore(player!, sub.grade.score);
+        return {
+          userId: uid,
+          nickname,
+          submitted: sub.submitted,
+          elapsedMs: sub.elapsedMs,
+          correct: sub.grade.correct,
+          score: sub.grade.score,
+          detail: sub.grade.detail ?? "",
+          newScore: player?.score ?? 0,
+        };
+      }
+      // 미제출자: timeout 채점
+      const grade = mg.engine.grade(mg.answer, null, mg.engine.totalMs);
+      if (grade.score > 0 && player) addScore(player, grade.score);
+      return {
+        userId: uid,
+        nickname,
+        submitted: null,
+        elapsedMs: mg.engine.totalMs,
+        correct: grade.correct,
+        score: grade.score,
+        detail: grade.detail ?? "타임아웃",
+        newScore: player?.score ?? 0,
+      };
+    });
+
+    this.broadcast("minigame_result", {
+      sessionId: mg.sessionId,
+      type: mg.engine.type,
+      cause,
+      correctAnswer: mg.answer,
+      results,
+    });
+
+    console.log(`[game:${this.roomId}] minigame end sid=${mg.sessionId} cause=${cause}`);
+
+    this.minigame = undefined;
+    this.state.activeMinigame = undefined;
+    this.state.phase = "in_turn";
+
+    this.clock.setTimeout(() => this.advanceTurn(), POST_MINIGAME_MS);
+  }
+
+  // ------------------------------------------------------------
   // helpers
   // ------------------------------------------------------------
 
   private clearTurnTimer() {
     this.turnTimer?.clear();
     this.turnTimer = undefined;
+  }
+
+  private clearMinigameTimer() {
+    this.minigameTimer?.clear();
+    this.minigameTimer = undefined;
   }
 
   private userIdOf(client: Client): string | undefined {

@@ -5,11 +5,17 @@ import { pickRandom, randInt } from "./random";
  * 한 턴에 처리된 칸 효과 1건. 클라에 broadcast해서 로그/토스트로 표시한다.
  */
 export type CellEffect = {
-  /** "bonus" | "penalty" | "item" | "event" | "minigame_skip" | "pvp_skip" | "group_skip" | "start" | "noop" */
+  /**
+   * "bonus" | "penalty" | "item" | "event" | "start" | "noop"
+   *   | "minigame_start"  (호출 측에서 미니게임 띄워야 함)
+   *   | "pvp_skip" | "group_skip"
+   */
   kind: string;
   delta: number;        // 점수 변동 (음수 가능)
   message: string;      // 유저에게 보여줄 한국어 문구
   itemCode?: string;    // item 효과일 때 획득 아이템 code
+  /** minigame_start일 때 어떤 종류인지 (deduction/memory/math/pattern/logic). */
+  minigameType?: string;
 };
 
 const ITEM_POOL = ["reverse_dice", "loaded_dice", "score_shield", "swap", "peek"] as const;
@@ -66,11 +72,12 @@ export function applyCellEffect(
     }
 
     case "minigame":
-      // Phase 5에서 실제 미니게임 띄움. 지금은 skip.
+      // 실제 미니게임 시작/채점은 GameRoom이 담당. 여기선 "띄워야 한다"는 신호만.
       return {
-        kind: "minigame_skip",
+        kind: "minigame_start",
         delta: 0,
-        message: `미니게임(${cell.subtype}) — Phase 5 구현 예정, 이번엔 통과`,
+        message: `미니게임(${cell.subtype}) 시작`,
+        minigameType: cell.subtype,
       };
 
     case "pvp":

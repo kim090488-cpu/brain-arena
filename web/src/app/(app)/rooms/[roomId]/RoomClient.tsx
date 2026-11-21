@@ -60,8 +60,8 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
           filter: `id=eq.${room.id}`,
         },
         async (payload) => {
-          const next = payload.new as { status: string };
-          if (next.status !== "in_game") return;
+          const next = payload.new as { status?: string };
+          if (next?.status !== "in_game") return;
 
           // games row에서 이 방의 최신 game id를 조회해 이동
           const { data: game } = await supabase

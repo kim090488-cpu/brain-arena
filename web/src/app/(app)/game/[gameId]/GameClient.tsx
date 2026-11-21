@@ -3,6 +3,11 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import {
+  MinigameModal,
+  type MinigameSessionView,
+  type MinigameResultView,
+} from "./MinigameModal";
 
 type Props = {
   gameId: string;
@@ -79,6 +84,8 @@ export function GameClient({
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [rankings, setRankings] = useState<RankingEntry[] | null>(null);
   const [lastDice, setLastDice] = useState<number | null>(null);
+  const [minigame, setMinigame] = useState<MinigameSessionView | null>(null);
+  const [minigameResult, setMinigameResult] = useState<MinigameResultView | null>(null);
   const roomRef = useRef<Room | null>(null);
   const logIdRef = useRef(0);
   const rolledThisTurnRef = useRef(false);
@@ -123,9 +130,12 @@ export function GameClient({
             round: number;
             maxRound: number;
             currentPlayerIdx: number;
-            players: Map<string, PlayerView & { items: { toArray?: () => string[] } | string[] }>;
-            board: ArrayLike<BoardCellView> & Iterable<BoardCellView>;
+            players?: Map<string, PlayerView & { items: { toArray?: () => string[] } | string[] }>;
+            board?: ArrayLike<BoardCellView> & Iterable<BoardCellView>;
           };
+          // 두 번째 접속자는 join 직후 state 전체가 populate되기 전에
+          // onStateChange가 호출되는 경우가 있다. players/board가 아직 없으면 skip.
+          if (!s || !s.players || !s.board) return;
           const players: PlayerView[] = [];
           s.players.forEach((p, userId) => {
             const itemsRaw = (p as unknown as { items: unknown }).items;
@@ -209,6 +219,28 @@ export function GameClient({
           },
         );
 
+        room.onMessage("minigame_started", (msg: MinigameSessionView) => {
+          setMinigame(msg);
+          setMinigameResult(null);
+          pushLog(`미니게임 시작 — ${msg.type}`, "event");
+        });
+
+        room.onMessage("minigame_result", (msg: MinigameResultView) => {
+          setMinigameResult(msg);
+          for (const r of msg.results) {
+            const tone: LogEntry["tone"] = r.correct ? "good" : "bad";
+            pushLog(
+              `${r.nickname} · ${r.correct ? "정답" : "오답"}${r.score > 0 ? ` +${r.score}` : ""}`,
+              tone,
+            );
+          }
+          // 서버가 POST_MINIGAME_MS(1.8s) 뒤 다음 턴을 시작함. 그 전에 모달 닫기.
+          setTimeout(() => {
+            setMinigame(null);
+            setMinigameResult(null);
+          }, 1600);
+        });
+
         room.onMessage("game_end", (msg: { rankings: RankingEntry[] }) => {
           setRankings(msg.rankings);
           pushLog("게임 종료", "event");
@@ -227,6 +259,7 @@ export function GameClient({
         });
       } catch (e) {
         if (cancelled) return;
+        console.error("[game] connect/sync failed:", e);
         setStatus("error");
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -248,6 +281,12 @@ export function GameClient({
     if (!room) return;
     rolledThisTurnRef.current = true;
     room.send("roll_dice", {});
+  };
+
+  const sendMinigameAnswer = (answer: unknown) => {
+    const room = roomRef.current;
+    if (!room) return;
+    room.send("minigame_answer", { answer });
   };
 
   const myTurn = turn?.userId === currentUserId && state?.phase === "in_turn";
@@ -309,6 +348,16 @@ export function GameClient({
             <LogPanel logs={logs} />
           </aside>
         </div>
+      )}
+
+      {minigame && !rankings && (
+        <MinigameModal
+          session={minigame}
+          result={minigameResult}
+          currentUserId={currentUserId}
+          onSubmit={sendMinigameAnswer}
+          now={now}
+        />
       )}
 
       {rankings && <ResultModal rankings={rankings} currentUserId={currentUserId} />}
