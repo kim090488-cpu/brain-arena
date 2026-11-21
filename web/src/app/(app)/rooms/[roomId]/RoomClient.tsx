@@ -26,29 +26,71 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
     players.length >= 2 && players.every((p) => p.is_ready || p.user_id === room.host_id);
 
   // Realtime 구독: room_players 변경 감지
+  //   - UPDATE/DELETE는 payload로 즉시 patch (레이스 없음)
+  //   - INSERT만 전체 재쿼리 (신규 참가자의 profile JOIN이 필요하므로)
   useEffect(() => {
     const supabase = createClient();
+    const reloadAll = async () => {
+      const { data: raw } = await supabase
+        .from("room_players")
+        .select(
+          `room_id, user_id, seat_index, is_ready, joined_at,
+           profile:profiles!room_players_user_id_fkey(username, avatar_url, level)`,
+        )
+        .eq("room_id", room.id)
+        .order("seat_index", { ascending: true });
+      setPlayers((raw as unknown as RoomPlayerRow[] | null) ?? []);
+    };
+
     const channel = supabase
       .channel(`room:${room.id}`)
       .on(
         "postgres_changes",
         {
-          event: "*",
+          event: "INSERT",
           schema: "public",
           table: "room_players",
           filter: `room_id=eq.${room.id}`,
         },
-        async () => {
-          // 변경 발생 시 최신 목록 다시 로드 (join된 profile 포함을 위해)
-          const { data: raw } = await supabase
-            .from("room_players")
-            .select(
-              `room_id, user_id, seat_index, is_ready, joined_at,
-               profile:profiles!room_players_user_id_fkey(username, avatar_url, level)`,
-            )
-            .eq("room_id", room.id)
-            .order("seat_index", { ascending: true });
-          setPlayers((raw as unknown as RoomPlayerRow[] | null) ?? []);
+        () => {
+          void reloadAll();
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "room_players",
+          filter: `room_id=eq.${room.id}`,
+        },
+        (payload) => {
+          const next = payload.new as Partial<RoomPlayerRow> & { user_id: string };
+          setPlayers((prev) =>
+            prev.map((p) =>
+              p.user_id === next.user_id
+                ? {
+                    ...p,
+                    is_ready: next.is_ready ?? p.is_ready,
+                    seat_index: next.seat_index ?? p.seat_index,
+                  }
+                : p,
+            ),
+          );
+        },
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "DELETE",
+          schema: "public",
+          table: "room_players",
+          filter: `room_id=eq.${room.id}`,
+        },
+        (payload) => {
+          const old = payload.old as { user_id?: string };
+          if (!old.user_id) return;
+          setPlayers((prev) => prev.filter((p) => p.user_id !== old.user_id));
         },
       )
       .on(
