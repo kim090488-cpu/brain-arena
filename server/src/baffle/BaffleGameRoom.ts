@@ -421,18 +421,132 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     this.state.phase = "ended";
     console.log(`[baffle:${this.roomId}] game ended`);
 
-    // 게임 종료 시 남은 힌트 전부 공개
+    // 남은 힌트 전부 공개
     for (const h of this.hintQueue) this.state.revealedHintIds.push(h);
     this.hintQueue = [];
 
-    // Phase 7에서 regulated: 랭킹·포인트 산정·stock_game_rules.revealed_at·
-    // game_sessions.ended_at·profiles.total_points 업데이트
+    let pointsAwarded: Array<{ userId: string; pointsAwarded: number }> = [];
+    try {
+      pointsAwarded = await this.persistEnd();
+    } catch (e) {
+      console.error(`[baffle:${this.roomId}] persist failed:`, e);
+    }
+
     this.broadcast("game_ended", {
       rankings: this.rankings(),
       rules: null,
-      pointsAwarded: [],
+      pointsAwarded,
     });
     this.clock.setTimeout(() => this.disconnect(), 10_000);
+  }
+
+  /**
+   * 게임 종료 시 영속화:
+   *   - 공동 등수 재산정 + 포인트 계산
+   *   - game_sessions.ended_at + winner_id
+   *   - game_session_results bulk insert
+   *   - stock_game_rules.revealed_at (규칙 공개 활성화)
+   *   - rooms.status='finished', finished_at
+   *   - profiles.total_points/wins/losses/games_played 업데이트
+   */
+  private async persistEnd(): Promise<Array<{ userId: string; pointsAwarded: number }>> {
+    const sb = getServiceClient();
+    const now = new Date().toISOString();
+    const players = Array.from(this.state.players.values());
+    const playerCount = players.length;
+
+    // 공동 등수 산정 (총자산 내림차순, 동점은 같은 rank, 다음 rank 건너뜀)
+    const sorted = [...players].sort((a, b) => b.totalAsset - a.totalAsset);
+    const scale = 1 + 0.1 * Math.max(0, playerCount - 2);
+    let currentRank = 0;
+    let prevAsset = Number.POSITIVE_INFINITY;
+    const results = sorted.map((p, i) => {
+      if (p.totalAsset < prevAsset) {
+        currentRank = i + 1;
+        prevAsset = p.totalAsset;
+      }
+      const baseByRank =
+        currentRank === 1 ? 100 : currentRank === 2 ? 70 : currentRank === 3 ? 50 : 30;
+      const points = Math.round(baseByRank * scale);
+      return {
+        userId: p.userId,
+        nickname: p.nickname,
+        rank: currentRank,
+        finalScore: p.totalAsset,
+        pointsAwarded: points,
+      };
+    });
+
+    const winner = results.find((r) => r.rank === 1);
+    const sessionId = this.state.sessionId;
+
+    // 1) game_sessions 마감
+    {
+      const { error } = await sb
+        .from("game_sessions")
+        .update({ ended_at: now, winner_id: winner?.userId ?? null })
+        .eq("id", sessionId);
+      if (error) console.error(`[baffle:${this.roomId}] game_sessions update:`, error.message);
+    }
+
+    // 2) game_session_results bulk insert
+    {
+      const rows = results.map((r) => ({
+        session_id: sessionId,
+        user_id: r.userId,
+        rank: r.rank,
+        points_awarded: r.pointsAwarded,
+        final_score: r.finalScore,
+        payload: null,
+      }));
+      const { error } = await sb.from("game_session_results").insert(rows);
+      if (error) console.error(`[baffle:${this.roomId}] game_session_results insert:`, error.message);
+    }
+
+    // 3) stock_game_rules.revealed_at
+    {
+      const { error } = await sb
+        .from("stock_game_rules")
+        .update({ revealed_at: now })
+        .eq("session_id", sessionId);
+      if (error) console.error(`[baffle:${this.roomId}] stock_game_rules reveal:`, error.message);
+    }
+
+    // 4) rooms 마감
+    {
+      const { error } = await sb
+        .from("rooms")
+        .update({ status: "finished", finished_at: now })
+        .eq("id", this.state.roomId);
+      if (error) console.error(`[baffle:${this.roomId}] rooms update:`, error.message);
+    }
+
+    // 5) profiles 업데이트 (플레이어별 read-modify-write)
+    for (const r of results) {
+      const isWinner = r.rank === 1;
+      const { data: prof } = await sb
+        .from("profiles")
+        .select("total_points, wins, losses, games_played")
+        .eq("id", r.userId)
+        .maybeSingle();
+      if (!prof) continue;
+      const { error } = await sb
+        .from("profiles")
+        .update({
+          total_points: prof.total_points + r.pointsAwarded,
+          wins: prof.wins + (isWinner ? 1 : 0),
+          losses: prof.losses + (isWinner ? 0 : 1),
+          games_played: prof.games_played + 1,
+        })
+        .eq("id", r.userId);
+      if (error) console.error(`[baffle:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+    }
+
+    console.log(
+      `[baffle:${this.roomId}] persist complete winner=${winner?.nickname ?? "none"} players=${playerCount}`,
+    );
+
+    return results.map((r) => ({ userId: r.userId, pointsAwarded: r.pointsAwarded }));
   }
 
   // ------------------------------------------------------------
