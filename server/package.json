@@ -1,14 +1,15 @@
 {
-  "name": "brain-arena-server",
+  "name": "baffle-server",
   "version": "0.1.0",
   "private": true,
-  "description": "Brain Arena realtime game server (Colyseus)",
+  "description": "Baffle Stock Game realtime server (Colyseus)",
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "preview-rules": "tsx scripts/preview-rules.ts"
   },
   "dependencies": {
     "@colyseus/monitor": "^0.16.0",
