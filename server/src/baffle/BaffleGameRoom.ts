@@ -11,6 +11,7 @@ import {
 } from "./rules/types";
 import type { RoundContext } from "./rules/context";
 import { applyDeltas, evaluateRound, type SymbolResolution } from "./rules/evaluator";
+import { buildTemplateSet, type RuleTemplate } from "./rules/hints";
 
 type CreateOptions = {
   gameId: string;      // = game_sessions.id
@@ -24,6 +25,7 @@ const INITIAL_PRICE = 100;
 const STARTING_CASH = 100_000;
 const MAX_ROUND = 20;
 const ROUND_SECONDS = 120;
+const HINTS_PER_ROUND = 3;
 
 type TradeRecord = {
   userId: string;
@@ -60,6 +62,12 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
 
   /** 서버 전용: 비공개 규칙 세트. 게임 종료 시까지 state에 올리지 않음. */
   private ruleSet!: RuleSet;
+
+  /** 규칙의 자연어 템플릿(hint 포함). onJoin에서 각 client에 1회 전송. */
+  private ruleTemplates: RuleTemplate[] = [];
+
+  /** 남은 힌트 ID 큐 (셔플됨). endRound마다 HINTS_PER_ROUND개씩 pop. */
+  private hintQueue: string[] = [];
 
   /** 라운드별 누적 거래. endRound에서 집계하고 초기화. */
   private trades: TradeRecord[] = [];
@@ -106,11 +114,14 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     this.playerOrder = (session.player_order ?? []) as string[];
     this.setMetadata({ gameId: session.id, roomId: session.room_id });
 
-    // 규칙 생성 + DB 저장
+    // 규칙 생성 + 템플릿 + DB 저장
     const report = generateBalancedRuleSet();
     this.ruleSet = report.ruleSet;
+    const templateSet = buildTemplateSet(this.ruleSet);
+    this.ruleTemplates = templateSet.templates;
+    this.hintQueue = templateSet.hintQueue;
     console.log(
-      `[baffle:${this.roomId}] rules generated passed=${report.verdict.passed} score=${report.verdict.score} conflict=${(report.stats.conflictRate * 100).toFixed(1)}%`,
+      `[baffle:${this.roomId}] rules generated passed=${report.verdict.passed} score=${report.verdict.score} conflict=${(report.stats.conflictRate * 100).toFixed(1)}% hints=${this.hintQueue.length}`,
     );
 
     const { error: rulesErr } = await sb.from("stock_game_rules").insert({
@@ -177,6 +188,9 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     console.log(
       `[baffle:${this.roomId}] join ${p.nickname} seat=${idx} total=${this.state.players.size}/${this.playerOrder.length}`,
     );
+
+    // 템플릿은 접속 시 1회 전송 (state에 넣기엔 크고 정적)
+    client.send("rule_templates", this.ruleTemplates);
 
     if (!this.started && this.state.players.size === this.playerOrder.length) {
       this.started = true;
@@ -374,7 +388,11 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       console.error(`[baffle:${this.roomId}] stock_game_rounds insert failed:`, roundErr.message);
     }
 
-    // 5) broadcast
+    // 5) 힌트 공개
+    const newHints = this.hintQueue.splice(0, HINTS_PER_ROUND);
+    for (const h of newHints) this.state.revealedHintIds.push(h);
+
+    // 6) broadcast
     this.broadcast("round_ended", {
       round: index,
       startingPrices,
@@ -382,15 +400,16 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       deltas: serializeResolutions(resolutions),
       volume: stats.volume,
       rankings: this.rankings(),
+      newHints,
     });
 
-    // 6) 다음 라운드용 prev 업데이트
+    // 7) 다음 라운드용 prev 업데이트
     this.prevStartingPrices = startingPrices;
     this.prevDeltas = toPrevDeltas(resolutions);
     this.prevVolume = stats.volume;
     this.prevTotalHeld = stats.totalHeld;
 
-    // 7) 다음 라운드 or 종료
+    // 8) 다음 라운드 or 종료
     if (index >= this.state.maxRound) {
       await this.endGame();
       return;
@@ -401,6 +420,10 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
   private async endGame() {
     this.state.phase = "ended";
     console.log(`[baffle:${this.roomId}] game ended`);
+
+    // 게임 종료 시 남은 힌트 전부 공개
+    for (const h of this.hintQueue) this.state.revealedHintIds.push(h);
+    this.hintQueue = [];
 
     // Phase 7에서 regulated: 랭킹·포인트 산정·stock_game_rules.revealed_at·
     // game_sessions.ended_at·profiles.total_points 업데이트

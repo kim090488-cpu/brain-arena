@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { HintPanel, type RuleTemplate } from "./HintPanel";
 
 /**
  * Phase 3-b 뼈대.
@@ -48,6 +49,7 @@ type StateView = {
   roundDeadline: number;
   symbols: SymbolView[];
   players: PlayerView[];
+  revealedHintIds: string[];
 };
 
 type ConnStatus = "connecting" | "connected" | "error" | "ended";
@@ -73,6 +75,7 @@ export function GameClient({
   const [state, setState] = useState<StateView | null>(null);
   const [now, setNow] = useState<number>(() => Date.now());
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [templates, setTemplates] = useState<RuleTemplate[]>([]);
   const roomRef = useRef<Room | null>(null);
   const logIdRef = useRef(0);
 
@@ -114,6 +117,7 @@ export function GameClient({
             roundDeadline: number;
             symbols?: Iterable<SymbolView>;
             players?: Map<string, PlayerView & { holdings: Map<string, number> | Record<string, number> }>;
+            revealedHintIds?: Iterable<string>;
           };
           if (!s || !s.symbols || !s.players) return;
 
@@ -153,6 +157,11 @@ export function GameClient({
           });
           players.sort((a, b) => a.sessionIndex - b.sessionIndex);
 
+          const revealedHintIds: string[] = [];
+          if (s.revealedHintIds) {
+            for (const id of s.revealedHintIds) revealedHintIds.push(id);
+          }
+
           setState({
             phase: s.phase,
             round: s.round,
@@ -161,19 +170,30 @@ export function GameClient({
             roundDeadline: s.roundDeadline,
             symbols,
             players,
+            revealedHintIds,
           });
         };
 
         room.onStateChange(syncView);
         syncView();
 
+        room.onMessage("rule_templates", (msg: RuleTemplate[]) => {
+          setTemplates(msg);
+        });
+
         room.onMessage("round_started", (msg: { round: number; maxRound: number }) => {
           pushLog(`라운드 ${msg.round} / ${msg.maxRound} 시작`, "event");
         });
 
-        room.onMessage("round_ended", (msg: { round: number }) => {
-          pushLog(`라운드 ${msg.round} 종료`, "info");
-        });
+        room.onMessage(
+          "round_ended",
+          (msg: { round: number; newHints?: string[] }) => {
+            pushLog(
+              `라운드 ${msg.round} 종료${msg.newHints?.length ? ` · 힌트 +${msg.newHints.length}` : ""}`,
+              "info",
+            );
+          },
+        );
 
         room.onMessage("game_ended", () => {
           pushLog("게임 종료", "event");
@@ -304,6 +324,10 @@ export function GameClient({
           <aside className="space-y-4">
             <MyPanel me={me ?? null} />
             <MyHoldings me={me ?? null} symbols={state.symbols} />
+            <HintPanel
+              templates={templates}
+              revealedIds={new Set(state.revealedHintIds)}
+            />
             <PlayerList players={state.players} currentUserId={currentUserId} />
             <LogPanel logs={logs} />
           </aside>

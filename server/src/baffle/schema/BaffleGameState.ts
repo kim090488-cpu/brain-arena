@@ -54,4 +54,7 @@ export class BaffleGameState extends Schema {
 
   @type({ map: BafflePlayerState }) players = new MapSchema<BafflePlayerState>();
   @type([SymbolState]) symbols = new ArraySchema<SymbolState>();
+
+  /** 지금까지 공개된 힌트 토큰 ID들. 라운드 종료마다 N개씩 증가. */
+  @type(["string"]) revealedHintIds = new ArraySchema<string>();
 }
