@@ -179,6 +179,22 @@ export function GameClient({
           pushLog("게임 종료", "event");
         });
 
+        room.onMessage(
+          "trade_accepted",
+          (msg: {
+            symbol: string;
+            side: "buy" | "sell";
+            qty: number;
+            price: number;
+            total: number;
+          }) => {
+            pushLog(
+              `${msg.side === "buy" ? "매수" : "매도"} ${msg.symbol} ${msg.qty}주 @${msg.price} (${msg.total.toLocaleString()}원)`,
+              "good",
+            );
+          },
+        );
+
         room.onMessage("trade_rejected", (msg: { reason: string }) => {
           pushLog(`거래 거부: ${msg.reason}`, "bad");
         });
@@ -277,13 +293,17 @@ export function GameClient({
             )}
 
             <SymbolTable symbols={state.symbols} />
-            <div className="rounded-xl border border-dashed border-white/10 bg-zinc-900/20 p-6 text-center text-xs text-zinc-500">
-              거래 UI는 Phase 6에서 구현.
-            </div>
+            <TradePanel
+              symbols={state.symbols}
+              me={me ?? null}
+              disabled={state.phase !== "trading"}
+              onSubmit={(payload) => roomRef.current?.send("trade", payload)}
+            />
           </section>
 
           <aside className="space-y-4">
             <MyPanel me={me ?? null} />
+            <MyHoldings me={me ?? null} symbols={state.symbols} />
             <PlayerList players={state.players} currentUserId={currentUserId} />
             <LogPanel logs={logs} />
           </aside>
@@ -334,6 +354,138 @@ function SymbolTable({ symbols }: { symbols: SymbolView[] }) {
           })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function TradePanel({
+  symbols,
+  me,
+  disabled,
+  onSubmit,
+}: {
+  symbols: SymbolView[];
+  me: PlayerView | null;
+  disabled: boolean;
+  onSubmit: (payload: { symbol: string; side: "buy" | "sell"; qty: number }) => void;
+}) {
+  const [symbol, setSymbol] = useState<string>(symbols[0]?.symbol ?? "A");
+  const [qty, setQty] = useState<number>(1);
+
+  const sym = symbols.find((s) => s.symbol === symbol);
+  const price = sym?.price ?? 0;
+  const total = price * qty;
+  const cash = me?.cash ?? 0;
+  const holding = me?.holdings?.[symbol] ?? 0;
+
+  const canBuy = !disabled && qty >= 1 && total <= cash;
+  const canSell = !disabled && qty >= 1 && holding >= qty;
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-4">
+      <h2 className="mb-3 text-xs uppercase tracking-widest text-zinc-400">거래</h2>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex flex-col text-xs text-zinc-400">
+          <span className="mb-1">종목</span>
+          <select
+            value={symbol}
+            onChange={(e) => setSymbol(e.target.value)}
+            disabled={disabled}
+            className="rounded-md border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm text-zinc-100"
+          >
+            {symbols.map((s) => (
+              <option key={s.symbol} value={s.symbol}>
+                {s.symbol} ({s.price}원)
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="flex flex-col text-xs text-zinc-400">
+          <span className="mb-1">수량</span>
+          <input
+            type="number"
+            min={1}
+            step={1}
+            value={qty}
+            onChange={(e) => setQty(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+            disabled={disabled}
+            className="w-24 rounded-md border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm text-zinc-100"
+          />
+        </label>
+
+        <div className="flex-1 min-w-32 text-xs text-zinc-500">
+          <div>합계: <span className="font-mono text-zinc-200">{total.toLocaleString()}원</span></div>
+          <div>현재 보유: <span className="font-mono text-zinc-200">{holding}주</span></div>
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => onSubmit({ symbol, side: "buy", qty })}
+            disabled={!canBuy}
+            className={`rounded-md px-4 py-1.5 text-sm font-semibold transition ${
+              canBuy
+                ? "bg-red-500/80 text-white hover:bg-red-500"
+                : "cursor-not-allowed bg-white/5 text-zinc-500"
+            }`}
+          >
+            매수
+          </button>
+          <button
+            type="button"
+            onClick={() => onSubmit({ symbol, side: "sell", qty })}
+            disabled={!canSell}
+            className={`rounded-md px-4 py-1.5 text-sm font-semibold transition ${
+              canSell
+                ? "bg-blue-500/80 text-white hover:bg-blue-500"
+                : "cursor-not-allowed bg-white/5 text-zinc-500"
+            }`}
+          >
+            매도
+          </button>
+        </div>
+      </div>
+      {disabled && (
+        <p className="mt-2 text-[11px] text-amber-300">
+          거래 가능 시간이 아닙니다 (라운드 정산 중).
+        </p>
+      )}
+    </div>
+  );
+}
+
+function MyHoldings({
+  me,
+  symbols,
+}: {
+  me: PlayerView | null;
+  symbols: SymbolView[];
+}) {
+  if (!me) return null;
+  return (
+    <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-4">
+      <h2 className="mb-2 text-xs uppercase tracking-widest text-zinc-400">보유 종목</h2>
+      <ul className="grid grid-cols-4 gap-1.5 text-xs">
+        {symbols.map((s) => {
+          const q = me.holdings?.[s.symbol] ?? 0;
+          return (
+            <li
+              key={s.symbol}
+              className={`flex flex-col items-center rounded-md border px-1 py-1.5 ${
+                q > 0 ? "border-cyan-400/40 bg-cyan-500/5" : "border-white/5"
+              }`}
+            >
+              <span className={`font-semibold ${q > 0 ? "text-cyan-100" : "text-zinc-500"}`}>
+                {s.symbol}
+              </span>
+              <span className={`font-mono ${q > 0 ? "text-zinc-100" : "text-zinc-600"}`}>
+                {q}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }

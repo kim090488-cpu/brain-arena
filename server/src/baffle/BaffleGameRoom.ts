@@ -130,9 +130,7 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     });
 
     this.onMessage("trade", (client, payload) => {
-      // Phase 5에서 구현
-      console.log(`[baffle:${this.roomId}] trade (Phase 5):`, payload);
-      client.send("trade_rejected", { reason: "거래 미구현 (Phase 5)" });
+      void this.handleTrade(client, payload);
     });
 
     console.log(
@@ -208,6 +206,91 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
   onDispose() {
     this.clearRoundTimer();
     console.log(`[baffle:${this.roomId}] disposed session=${this.state.sessionId}`);
+  }
+
+  // ------------------------------------------------------------
+  // 거래 (Phase 5)
+  // ------------------------------------------------------------
+
+  private async handleTrade(client: Client, payload: unknown) {
+    const userId = this.userIdOf(client);
+    if (!userId) return;
+
+    // 입력 검증
+    const parsed = parseTradePayload(payload);
+    if (!parsed) {
+      client.send("trade_rejected", { reason: "잘못된 요청" });
+      return;
+    }
+    const { symbol, side, qty } = parsed;
+
+    if (this.state.phase !== "trading") {
+      client.send("trade_rejected", { reason: "지금은 거래 가능 시간이 아닙니다." });
+      return;
+    }
+
+    const player = this.state.players.get(userId);
+    if (!player) {
+      client.send("trade_rejected", { reason: "플레이어 상태 없음" });
+      return;
+    }
+    const symState = this.state.symbols.find((s) => s.symbol === symbol);
+    if (!symState) {
+      client.send("trade_rejected", { reason: `종목 ${symbol} 없음` });
+      return;
+    }
+
+    const price = symState.price;
+    const total = price * qty;
+
+    if (side === "buy") {
+      if (player.cash < total) {
+        client.send("trade_rejected", { reason: `현금 부족 (필요: ${total.toLocaleString()}원)` });
+        return;
+      }
+      player.cash -= total;
+      player.holdings.set(symbol, (player.holdings.get(symbol) ?? 0) + qty);
+    } else {
+      const holding = player.holdings.get(symbol) ?? 0;
+      if (holding < qty) {
+        client.send("trade_rejected", { reason: `보유량 부족 (현재 ${holding}주)` });
+        return;
+      }
+      player.holdings.set(symbol, holding - qty);
+      player.cash += total;
+    }
+
+    // 라운드 집계용 메모리 기록
+    this.trades.push({ userId, symbol, side, qty, price });
+
+    // 총자산·등수 재계산
+    this.recalculateTotalAssets();
+
+    // 응답
+    client.send("trade_accepted", {
+      symbol,
+      side,
+      qty,
+      price,
+      total,
+      cashAfter: player.cash,
+      holdingAfter: player.holdings.get(symbol) ?? 0,
+    });
+
+    // DB에 기록 (fire-and-forget; 실패해도 게임은 계속)
+    const sb = getServiceClient();
+    const { error } = await sb.from("stock_game_transactions").insert({
+      session_id: this.state.sessionId,
+      round_index: this.state.round,
+      user_id: userId,
+      symbol,
+      side,
+      qty,
+      price,
+    });
+    if (error) {
+      console.error(`[baffle:${this.roomId}] stock_game_transactions insert:`, error.message);
+    }
   }
 
   // ------------------------------------------------------------
@@ -449,3 +532,23 @@ function toPrevDeltas(
 
 // Rule import는 generator 내부에서만 사용. 여기선 참조만 유지.
 void (null as unknown as Rule);
+
+// ----------------------------------------------------------------
+// 거래 payload 검증
+// ----------------------------------------------------------------
+
+function isSymbolId(v: unknown): v is SymbolId {
+  return typeof v === "string" && (SYMBOLS as readonly string[]).includes(v);
+}
+
+function parseTradePayload(
+  payload: unknown,
+): { symbol: SymbolId; side: "buy" | "sell"; qty: number } | null {
+  if (!payload || typeof payload !== "object") return null;
+  const p = payload as Record<string, unknown>;
+  if (!isSymbolId(p.symbol)) return null;
+  if (p.side !== "buy" && p.side !== "sell") return null;
+  const qty = typeof p.qty === "number" ? Math.floor(p.qty) : NaN;
+  if (!Number.isFinite(qty) || qty < 1 || qty > 10_000) return null;
+  return { symbol: p.symbol as SymbolId, side: p.side, qty };
+}
