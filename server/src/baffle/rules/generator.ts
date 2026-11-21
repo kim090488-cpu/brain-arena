@@ -95,26 +95,48 @@ function makeNode(
 ): ConditionNode {
   const count = pickCount(rng);  // 1 | 2 | 3
   const conditions: Condition[] = [];
-  for (let i = 0; i < count; i++) {
-    conditions.push(makeCondition(group, self, pool, pick, rng));
+  const seen = new Set<string>();
+
+  let attempts = 0;
+  while (conditions.length < count && attempts < 20) {
+    attempts += 1;
+    const c = makeCondition(group, self, pool, pick, rng);
+    const key = conditionKey(c);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    conditions.push(c);
   }
 
   if (conditions.length === 1) {
     return { op: "COND", condition: conditions[0] };
   }
 
-  // 2~3개 조건 → AND(0.6) 또는 OR(0.4) 랜덤
-  const op: "AND" | "OR" = rng() < 0.6 ? "AND" : "OR";
+  // 2개 조건: AND 40% / OR 60%. 3개 조건: OR 전용(3-AND는 발동 확률 극히 낮음).
+  const op: "AND" | "OR" =
+    conditions.length === 3 ? "OR" : rng() < 0.4 ? "AND" : "OR";
   return {
     op,
     children: conditions.map((c) => ({ op: "COND", condition: c })),
   };
 }
 
+/** 조건의 식별 키 (중복 방지용). targets 배열은 정렬해서 순서 무시. */
+export function conditionKey(c: Condition): string {
+  const parts: string[] = [c.kind];
+  if ("target" in c) parts.push(`t=${c.target}`);
+  if ("targets" in c) parts.push(`ts=${[...c.targets].sort().join(",")}`);
+  if ("threshold" in c) parts.push(`th=${c.threshold}`);
+  if ("qty" in c) parts.push(`q=${c.qty}`);
+  if ("pct" in c) parts.push(`p=${c.pct}`);
+  if ("rank" in c) parts.push(`r=${c.rank}`);
+  if ("price" in c) parts.push(`pr=${c.price}`);
+  return parts.join("|");
+}
+
 function pickCount(rng: () => number): 1 | 2 | 3 {
   const r = rng();
-  if (r < 0.4) return 1;
-  if (r < 0.8) return 2;
+  if (r < 0.55) return 1;
+  if (r < 0.9) return 2;
   return 3;
 }
 
@@ -190,6 +212,9 @@ function makeStockCondition(
   }
 }
 
+// 임계값은 Phase 4-D 몬테카를로 시뮬(5명 × 라운드당 2~4거래 × 1~10주 범위)에 맞춰 튜닝됨.
+// 가짜 플레이어 기본값 기준 라운드별 종목당 평균 거래량은 10~20주 정도.
+
 function makeVolumeCondition(
   pool: SymbolId[],
   pick: <T>(arr: readonly T[]) => T,
@@ -198,11 +223,11 @@ function makeVolumeCondition(
   const sub = Math.floor(rng() * 6);
   const target = pick(pool);
   switch (sub) {
-    case 0: return { kind: "volume_at_least", target, qty: pickQty(rng, 20, 60, 10) };
-    case 1: return { kind: "volume_at_most", target, qty: pickQty(rng, 5, 20, 5) };
+    case 0: return { kind: "volume_at_least", target, qty: pickQty(rng, 10, 30, 5) };
+    case 1: return { kind: "volume_at_most", target, qty: pickQty(rng, 3, 10, 1) };
     case 2: return { kind: "volume_increased", target };
     case 3: return { kind: "volume_decreased", target };
-    case 4: return { kind: "volume_growth_at_least", target, pct: pickQty(rng, 30, 100, 10) };
+    case 4: return { kind: "volume_growth_at_least", target, pct: pickQty(rng, 20, 60, 10) };
     default: return { kind: "volume_rank_top", target, rank: pickQty(rng, 1, 3, 1) };
   }
 }
@@ -215,10 +240,10 @@ function makeHeldCondition(
   const sub = Math.floor(rng() * 6);
   const target = pick(pool);
   switch (sub) {
-    case 0: return { kind: "total_held_at_least", target, qty: pickQty(rng, 20, 80, 10) };
-    case 1: return { kind: "total_held_at_most", target, qty: pickQty(rng, 5, 20, 5) };
-    case 2: return { kind: "any_player_held_at_least", target, qty: pickQty(rng, 10, 30, 5) };
-    case 3: return { kind: "held_ratio_at_least", target, pct: pickQty(rng, 15, 30, 5) };
+    case 0: return { kind: "total_held_at_least", target, qty: pickQty(rng, 10, 40, 5) };
+    case 1: return { kind: "total_held_at_most", target, qty: pickQty(rng, 3, 10, 1) };
+    case 2: return { kind: "any_player_held_at_least", target, qty: pickQty(rng, 3, 15, 2) };
+    case 3: return { kind: "held_ratio_at_least", target, pct: pickQty(rng, 15, 25, 5) };
     case 4: return { kind: "total_held_increased", target };
     default: return { kind: "total_held_decreased", target };
   }
@@ -232,10 +257,10 @@ function makeBuySellCondition(
   const sub = Math.floor(rng() * 6);
   const target = pick(pool);
   switch (sub) {
-    case 0: return { kind: "buy_volume_at_least", target, qty: pickQty(rng, 15, 50, 5) };
-    case 1: return { kind: "sell_volume_at_least", target, qty: pickQty(rng, 15, 50, 5) };
-    case 2: return { kind: "net_buy_at_least", target, qty: pickQty(rng, 10, 30, 5) };
-    case 3: return { kind: "net_sell_at_least", target, qty: pickQty(rng, 10, 30, 5) };
+    case 0: return { kind: "buy_volume_at_least", target, qty: pickQty(rng, 5, 20, 5) };
+    case 1: return { kind: "sell_volume_at_least", target, qty: pickQty(rng, 5, 20, 5) };
+    case 2: return { kind: "net_buy_at_least", target, qty: pickQty(rng, 3, 12, 3) };
+    case 3: return { kind: "net_sell_at_least", target, qty: pickQty(rng, 3, 12, 3) };
     case 4: return { kind: "buy_exceeds_sell", target };
     default: return { kind: "sell_exceeds_buy", target };
   }

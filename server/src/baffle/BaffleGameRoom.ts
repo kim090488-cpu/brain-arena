@@ -2,36 +2,75 @@ import { Client, Delayed, Room } from "colyseus";
 import { BaffleGameState, BafflePlayerState, SymbolState } from "./schema/BaffleGameState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { generateBalancedRuleSet } from "./rules/balance";
+import {
+  SYMBOLS,
+  type Rule,
+  type RuleSet,
+  type SymbolId,
+} from "./rules/types";
+import type { RoundContext } from "./rules/context";
+import { applyDeltas, evaluateRound, type SymbolResolution } from "./rules/evaluator";
 
 type CreateOptions = {
-  gameId: string;      // = game_sessions.id (/game/[gameId] 경로 파라미터 유지)
+  gameId: string;      // = game_sessions.id
 };
 
 type JoinOptions = {
   token: string;
 };
 
-const SYMBOLS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
 const INITIAL_PRICE = 100;
 const STARTING_CASH = 100_000;
 const MAX_ROUND = 20;
 const ROUND_SECONDS = 120;
 
+type TradeRecord = {
+  userId: string;
+  symbol: SymbolId;
+  side: "buy" | "sell";
+  qty: number;
+  price: number;
+};
+
+type RoundStats = {
+  volume: Record<SymbolId, { buy: number; sell: number; total: number }>;
+  totalHeld: Record<SymbolId, number>;
+  playerHoldings: Array<Record<SymbolId, number>>;
+};
+
 /**
- * Phase 3-b 뼈대.
- *   - 접속 수신, 전원 입장 시 라운드 1 시작 메시지만 뿌림
- *   - 거래/규칙 평가/영속화는 Phase 4~5에서 구현
+ * Phase 4-E: 규칙 엔진 통합.
+ *   - onCreate에서 밸런스 규칙 생성 + DB(stock_game_rules) 저장
+ *   - 라운드 종료 시 RoundContext 구성 + evaluateRound + applyDeltas
+ *   - state.symbols 업데이트 + stock_game_rounds INSERT + broadcast
+ *
+ * 거래(trade) 메시지는 Phase 5에서 구현. 지금은 trades 배열이 항상 비어있고
+ * 거래량·보유량 데이터가 전부 0이라 B/C/D 유형 조건은 발동 안 함.
+ * A/E 유형(다른 종목·가격 변동)만 라운드 2+부터 작동.
  */
 export class BaffleGameRoom extends Room<BaffleGameState> {
   state = new BaffleGameState();
   maxClients = 10;
   autoDispose = true;
 
-  /** game_sessions.player_order (uuid[]) */
   private playerOrder: string[] = [];
-
   private roundTimer?: Delayed;
   private started = false;
+
+  /** 서버 전용: 비공개 규칙 세트. 게임 종료 시까지 state에 올리지 않음. */
+  private ruleSet!: RuleSet;
+
+  /** 라운드별 누적 거래. endRound에서 집계하고 초기화. */
+  private trades: TradeRecord[] = [];
+
+  /** 이전 라운드 데이터 (라운드 N 평가 시 사용). */
+  private prevStartingPrices: Record<SymbolId, number> = emptyPrices();
+  private prevDeltas: Record<SymbolId, { rose: boolean; fell: boolean; deltaPct: number }> =
+    emptyDeltas();
+  private prevVolume: Record<SymbolId, { buy: number; sell: number; total: number }> =
+    emptyVolume();
+  private prevTotalHeld: Record<SymbolId, number> = emptyHeld();
 
   async onCreate(options: CreateOptions) {
     if (!options?.gameId) throw new Error("gameId is required");
@@ -56,7 +95,6 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     this.state.round = 0;
     this.state.maxRound = MAX_ROUND;
 
-    // 종목 초기화 (전부 initial_price)
     for (const sym of SYMBOLS) {
       const s = new SymbolState();
       s.symbol = sym;
@@ -68,13 +106,32 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     this.playerOrder = (session.player_order ?? []) as string[];
     this.setMetadata({ gameId: session.id, roomId: session.room_id });
 
+    // 규칙 생성 + DB 저장
+    const report = generateBalancedRuleSet();
+    this.ruleSet = report.ruleSet;
+    console.log(
+      `[baffle:${this.roomId}] rules generated passed=${report.verdict.passed} score=${report.verdict.score} conflict=${(report.stats.conflictRate * 100).toFixed(1)}%`,
+    );
+
+    const { error: rulesErr } = await sb.from("stock_game_rules").insert({
+      session_id: session.id,
+      rules: report.ruleSet as unknown as Record<string, unknown>,
+      initial_price: INITIAL_PRICE,
+    });
+    if (rulesErr) {
+      console.error(`[baffle:${this.roomId}] stock_game_rules insert failed:`, rulesErr.message);
+    }
+
+    // 초기 prev 상태
+    for (const s of SYMBOLS) this.prevStartingPrices[s] = INITIAL_PRICE;
+
     this.onMessage("ping", (client) => {
       client.send("pong", { ts: Date.now() });
     });
 
-    // Phase 5에서 처리할 자리 (지금은 수신 로그만)
     this.onMessage("trade", (client, payload) => {
-      console.log(`[baffle:${this.roomId}] trade (not implemented yet):`, payload);
+      // Phase 5에서 구현
+      console.log(`[baffle:${this.roomId}] trade (Phase 5):`, payload);
       client.send("trade_rejected", { reason: "거래 미구현 (Phase 5)" });
     });
 
@@ -123,7 +180,6 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       `[baffle:${this.roomId}] join ${p.nickname} seat=${idx} total=${this.state.players.size}/${this.playerOrder.length}`,
     );
 
-    // 전원 입장 → 라운드 1 시작
     if (!this.started && this.state.players.size === this.playerOrder.length) {
       this.started = true;
       this.startRound(1);
@@ -155,7 +211,7 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
   }
 
   // ------------------------------------------------------------
-  // 라운드 (Phase 3-b: 뼈대만. 실제 거래/평가는 Phase 5)
+  // 라운드
   // ------------------------------------------------------------
 
   private startRound(index: number) {
@@ -164,6 +220,7 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     this.state.phase = "trading";
     this.state.roundStartedAt = now;
     this.state.roundDeadline = now + ROUND_SECONDS * 1000;
+    this.trades = [];
 
     const startingPrices: Record<string, number> = {};
     for (const s of this.state.symbols) startingPrices[s.symbol] = s.price;
@@ -176,38 +233,97 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     });
     console.log(`[baffle:${this.roomId}] round ${index} started`);
 
-    // 임시: 라운드 끝나면 그냥 다음 라운드로 (실제 평가는 Phase 5)
     this.roundTimer = this.clock.setTimeout(() => {
-      this.endRound(index);
+      void this.endRound(index);
     }, ROUND_SECONDS * 1000);
   }
 
-  private endRound(index: number) {
+  private async endRound(index: number) {
     this.clearRoundTimer();
     this.state.phase = "resolving";
 
-    // Phase 5: 여기서 규칙 평가 + 가격 업데이트
+    // 1) 현재 라운드 집계
+    const startingPrices = this.snapshotPrices();
+    const stats = this.aggregateRound();
+
+    // 2) RoundContext 구성 + 평가
+    const ctx: RoundContext = {
+      round: index,
+      startingPrices,
+      prevStartingPrices: this.prevStartingPrices,
+      prevDeltas: this.prevDeltas,
+      volume: stats.volume,
+      prevVolume: this.prevVolume,
+      totalHeld: stats.totalHeld,
+      prevTotalHeld: this.prevTotalHeld,
+      playerHoldings: stats.playerHoldings,
+    };
+    const resolutions = evaluateRound(this.ruleSet, ctx);
+    const endingPrices = applyDeltas(startingPrices, resolutions);
+
+    // 3) state.symbols 업데이트 + 플레이어 총자산 재계산
+    for (const s of this.state.symbols) {
+      const r = resolutions[s.symbol as SymbolId];
+      s.prevPrice = s.price;
+      s.price = endingPrices[s.symbol as SymbolId];
+      s.rose = r.rose;
+      s.fell = r.fell;
+      s.lastDeltaPct = r.deltaPct;
+    }
+    this.recalculateTotalAssets();
+
+    // 4) DB 저장 (서비스 롤)
+    const sb = getServiceClient();
+    const { error: roundErr } = await sb.from("stock_game_rounds").insert({
+      session_id: this.state.sessionId,
+      round_index: index,
+      started_at: new Date(this.state.roundStartedAt).toISOString(),
+      ended_at: new Date().toISOString(),
+      starting_prices: startingPrices,
+      ending_prices: endingPrices,
+      deltas: serializeResolutions(resolutions),
+      volume: stats.volume,
+      holdings_snapshot: {
+        totalHeld: stats.totalHeld,
+      },
+    });
+    if (roundErr) {
+      console.error(`[baffle:${this.roomId}] stock_game_rounds insert failed:`, roundErr.message);
+    }
+
+    // 5) broadcast
     this.broadcast("round_ended", {
       round: index,
-      pricesAfter: Object.fromEntries(this.state.symbols.map((s) => [s.symbol, s.price])),
-      deltas: {},
-      volume: {},
-      rankings: [],
+      startingPrices,
+      endingPrices,
+      deltas: serializeResolutions(resolutions),
+      volume: stats.volume,
+      rankings: this.rankings(),
     });
 
+    // 6) 다음 라운드용 prev 업데이트
+    this.prevStartingPrices = startingPrices;
+    this.prevDeltas = toPrevDeltas(resolutions);
+    this.prevVolume = stats.volume;
+    this.prevTotalHeld = stats.totalHeld;
+
+    // 7) 다음 라운드 or 종료
     if (index >= this.state.maxRound) {
-      this.endGame();
+      await this.endGame();
       return;
     }
     this.clock.setTimeout(() => this.startRound(index + 1), 1500);
   }
 
-  private endGame() {
+  private async endGame() {
     this.state.phase = "ended";
     console.log(`[baffle:${this.roomId}] game ended`);
+
+    // Phase 7에서 regulated: 랭킹·포인트 산정·stock_game_rules.revealed_at·
+    // game_sessions.ended_at·profiles.total_points 업데이트
     this.broadcast("game_ended", {
-      rankings: [],
-      rules: null,          // Phase 7에서 공개
+      rankings: this.rankings(),
+      rules: null,
       pointsAwarded: [],
     });
     this.clock.setTimeout(() => this.disconnect(), 10_000);
@@ -216,6 +332,68 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
   // ------------------------------------------------------------
   // helpers
   // ------------------------------------------------------------
+
+  private snapshotPrices(): Record<SymbolId, number> {
+    const p = {} as Record<SymbolId, number>;
+    for (const s of this.state.symbols) p[s.symbol as SymbolId] = s.price;
+    return p;
+  }
+
+  private aggregateRound(): RoundStats {
+    const volume = emptyVolume();
+    for (const t of this.trades) {
+      const v = volume[t.symbol];
+      if (t.side === "buy") v.buy += t.qty;
+      else v.sell += t.qty;
+      v.total += t.qty;
+    }
+
+    const totalHeld = emptyHeld();
+    const playerHoldings: Array<Record<SymbolId, number>> = [];
+    this.state.players.forEach((p) => {
+      const ph = {} as Record<SymbolId, number>;
+      for (const s of SYMBOLS) {
+        const q = p.holdings.get(s) ?? 0;
+        ph[s] = q;
+        totalHeld[s] += q;
+      }
+      playerHoldings.push(ph);
+    });
+
+    return { volume, totalHeld, playerHoldings };
+  }
+
+  private recalculateTotalAssets() {
+    this.state.players.forEach((p) => {
+      let asset = p.cash;
+      for (const s of this.state.symbols) {
+        const q = p.holdings.get(s.symbol) ?? 0;
+        asset += q * s.price;
+      }
+      p.totalAsset = asset;
+    });
+    // 등수 매김
+    const sorted = Array.from(this.state.players.values()).sort(
+      (a, b) => b.totalAsset - a.totalAsset,
+    );
+    let rank = 0;
+    let prev = Number.POSITIVE_INFINITY;
+    sorted.forEach((p, i) => {
+      if (p.totalAsset < prev) {
+        rank = i + 1;
+        prev = p.totalAsset;
+      }
+      p.rank = rank;
+    });
+  }
+
+  private rankings(): Array<{ userId: string; nickname: string; totalAsset: number; rank: number }> {
+    const list: Array<{ userId: string; nickname: string; totalAsset: number; rank: number }> = [];
+    this.state.players.forEach((p) => {
+      list.push({ userId: p.userId, nickname: p.nickname, totalAsset: p.totalAsset, rank: p.rank });
+    });
+    return list.sort((a, b) => a.rank - b.rank);
+  }
 
   private clearRoundTimer() {
     this.roundTimer?.clear();
@@ -226,3 +404,48 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     return (client.userData as { userId?: string } | undefined)?.userId;
   }
 }
+
+// ----------------------------------------------------------------
+// 보조 함수 (파일 상단 const / state 바깥)
+// ----------------------------------------------------------------
+
+function emptyPrices(): Record<SymbolId, number> {
+  const r = {} as Record<SymbolId, number>;
+  for (const s of SYMBOLS) r[s] = INITIAL_PRICE;
+  return r;
+}
+
+function emptyVolume(): Record<SymbolId, { buy: number; sell: number; total: number }> {
+  const r = {} as Record<SymbolId, { buy: number; sell: number; total: number }>;
+  for (const s of SYMBOLS) r[s] = { buy: 0, sell: 0, total: 0 };
+  return r;
+}
+
+function emptyHeld(): Record<SymbolId, number> {
+  const r = {} as Record<SymbolId, number>;
+  for (const s of SYMBOLS) r[s] = 0;
+  return r;
+}
+
+function emptyDeltas(): Record<SymbolId, { rose: boolean; fell: boolean; deltaPct: number }> {
+  const r = {} as Record<SymbolId, { rose: boolean; fell: boolean; deltaPct: number }>;
+  for (const s of SYMBOLS) r[s] = { rose: false, fell: false, deltaPct: 0 };
+  return r;
+}
+
+function serializeResolutions(res: Record<SymbolId, SymbolResolution>) {
+  const r = {} as Record<SymbolId, { rose: boolean; fell: boolean; deltaPct: number }>;
+  for (const s of SYMBOLS) {
+    r[s] = { rose: res[s].rose, fell: res[s].fell, deltaPct: res[s].deltaPct };
+  }
+  return r;
+}
+
+function toPrevDeltas(
+  res: Record<SymbolId, SymbolResolution>,
+): Record<SymbolId, { rose: boolean; fell: boolean; deltaPct: number }> {
+  return serializeResolutions(res);
+}
+
+// Rule import는 generator 내부에서만 사용. 여기선 참조만 유지.
+void (null as unknown as Rule);
