@@ -18,15 +18,22 @@ type SymbolView = {
   lastDeltaPct: number;
 };
 
+export type RoundTradeStats = {
+  round: number;
+  volume: { buy: number; sell: number; total: number };
+  totalHeld: number;
+};
+
 type Props = {
   symbol: SymbolView;
   history: number[];                  // [초기가, 라운드1 종료가, ...]
   rise: RuleTemplate | undefined;
   fall: RuleTemplate | undefined;
   revealedIds: Set<string>;
+  latestStats?: RoundTradeStats;
 };
 
-export function StockCard({ symbol, history, rise, fall, revealedIds }: Props) {
+export function StockCard({ symbol, history, rise, fall, revealedIds, latestStats }: Props) {
   const tone = symbol.rose
     ? "border-red-500/40 bg-red-500/5"
     : symbol.fell
@@ -67,6 +74,27 @@ export function StockCard({ symbol, history, rise, fall, revealedIds }: Props) {
 
       {/* 미니 차트 */}
       <MiniChart history={history} rose={symbol.rose} fell={symbol.fell} />
+
+      {/* 라운드 거래 데이터 */}
+      {latestStats && (
+        <div className="grid grid-cols-2 gap-2 border-t border-white/5 pt-1.5 font-mono text-[10px] text-zinc-400">
+          <div>
+            <span className="text-zinc-500">거래 </span>
+            <span className="text-zinc-100">{latestStats.volume.total}</span>
+            <span className="text-zinc-600">
+              {" ("}
+              <span className="text-red-400">매수 {latestStats.volume.buy}</span>
+              <span className="text-zinc-600"> / </span>
+              <span className="text-blue-400">매도 {latestStats.volume.sell}</span>
+              {")"}
+            </span>
+          </div>
+          <div className="text-right">
+            <span className="text-zinc-500">총 보유 </span>
+            <span className="text-zinc-100">{latestStats.totalHeld}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

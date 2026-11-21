@@ -227,6 +227,29 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
   onDispose() {
     this.clearRoundTimer();
     console.log(`[baffle:${this.roomId}] disposed session=${this.state.sessionId}`);
+
+    // 정상 endGame으로 마감된 경우가 아니면 abandoned 처리.
+    // dispose는 모든 클라이언트가 떠난 뒤 자동 호출되므로 await 불가 — fire-and-forget.
+    if (this.state.phase !== "ended" && this.state.sessionId) {
+      const sb = getServiceClient();
+      const now = new Date().toISOString();
+      void sb
+        .from("game_sessions")
+        .update({ ended_at: now })
+        .eq("id", this.state.sessionId)
+        .is("ended_at", null)
+        .then(({ error }) => {
+          if (error) console.error(`[baffle:${this.roomId}] abandon session:`, error.message);
+        });
+      void sb
+        .from("rooms")
+        .update({ status: "abandoned", finished_at: now })
+        .eq("id", this.state.roomId)
+        .eq("status", "in_game")
+        .then(({ error }) => {
+          if (error) console.error(`[baffle:${this.roomId}] abandon room:`, error.message);
+        });
+    }
   }
 
   // ------------------------------------------------------------
@@ -406,6 +429,7 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       endingPrices,
       deltas: serializeResolutions(resolutions),
       volume: stats.volume,
+      totalHeld: stats.totalHeld,
       rankings: this.rankings(),
       newHints,
     });

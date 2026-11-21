@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
 import { type RuleTemplate } from "./HintPanel";
-import { StockCard } from "./StockCard";
+import { StockCard, type RoundTradeStats } from "./StockCard";
 import { ResultModal, type RankingEntry } from "./ResultModal";
 
 /**
@@ -86,6 +86,7 @@ export function GameClient({
   const [priceHistory, setPriceHistory] = useState<Record<string, number[]>>(() =>
     initialPriceHistory(),
   );
+  const [latestStats, setLatestStats] = useState<Record<string, RoundTradeStats>>({});
   const [finalResult, setFinalResult] = useState<FinalResult | null>(null);
   const roomRef = useRef<Room | null>(null);
   const logIdRef = useRef(0);
@@ -202,6 +203,8 @@ export function GameClient({
             round: number;
             newHints?: string[];
             endingPrices?: Record<string, number>;
+            volume?: Record<string, { buy: number; sell: number; total: number }>;
+            totalHeld?: Record<string, number>;
           }) => {
             pushLog(
               `라운드 ${msg.round} 종료${msg.newHints?.length ? ` · 힌트 +${msg.newHints.length}` : ""}`,
@@ -215,6 +218,17 @@ export function GameClient({
                 }
                 return next;
               });
+            }
+            if (msg.volume && msg.totalHeld) {
+              const stats: Record<string, RoundTradeStats> = {};
+              for (const sym of Object.keys(msg.volume)) {
+                stats[sym] = {
+                  round: msg.round,
+                  volume: msg.volume[sym],
+                  totalHeld: msg.totalHeld[sym] ?? 0,
+                };
+              }
+              setLatestStats(stats);
             }
           },
         );
@@ -353,6 +367,7 @@ export function GameClient({
               templates={templates}
               revealedIds={new Set(state.revealedHintIds)}
               priceHistory={priceHistory}
+              latestStats={latestStats}
             />
             <TradePanel
               symbols={state.symbols}
@@ -410,11 +425,13 @@ function StockGrid({
   templates,
   revealedIds,
   priceHistory,
+  latestStats,
 }: {
   symbols: SymbolView[];
   templates: RuleTemplate[];
   revealedIds: Set<string>;
   priceHistory: Record<string, number[]>;
+  latestStats: Record<string, RoundTradeStats>;
 }) {
   const byTarget = new Map<string, { rise?: RuleTemplate; fall?: RuleTemplate }>();
   for (const t of templates) {
@@ -424,7 +441,6 @@ function StockGrid({
     byTarget.set(t.target, slot);
   }
 
-  // symbols 배열 순서가 A~H로 정렬됐다고 가정
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       {symbols.map((sym) => {
@@ -437,6 +453,7 @@ function StockGrid({
             rise={slot.rise}
             fall={slot.fall}
             revealedIds={revealedIds}
+            latestStats={latestStats[sym.symbol]}
           />
         );
       })}
