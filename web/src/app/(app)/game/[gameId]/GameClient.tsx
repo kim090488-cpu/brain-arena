@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
 import { type RuleTemplate } from "./HintPanel";
 import { StockCard } from "./StockCard";
+import { ResultModal, type RankingEntry } from "./ResultModal";
 
 /**
  * Phase 3-b 뼈대.
@@ -61,6 +62,11 @@ type LogEntry = {
   tone: "info" | "good" | "bad" | "event";
 };
 
+type FinalResult = {
+  rankings: RankingEntry[];
+  pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
+};
+
 export function GameClient({
   gameId,
   roomId,
@@ -80,6 +86,7 @@ export function GameClient({
   const [priceHistory, setPriceHistory] = useState<Record<string, number[]>>(() =>
     initialPriceHistory(),
   );
+  const [finalResult, setFinalResult] = useState<FinalResult | null>(null);
   const roomRef = useRef<Room | null>(null);
   const logIdRef = useRef(0);
 
@@ -212,9 +219,21 @@ export function GameClient({
           },
         );
 
-        room.onMessage("game_ended", () => {
-          pushLog("게임 종료", "event");
-        });
+        room.onMessage(
+          "game_ended",
+          (msg: {
+            rankings?: RankingEntry[];
+            pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
+          }) => {
+            pushLog("게임 종료", "event");
+            if (msg.rankings) {
+              setFinalResult({
+                rankings: msg.rankings,
+                pointsAwarded: msg.pointsAwarded,
+              });
+            }
+          },
+        );
 
         room.onMessage(
           "trade_accepted",
@@ -350,6 +369,15 @@ export function GameClient({
             <LogPanel logs={logs} />
           </aside>
         </div>
+      )}
+
+      {finalResult && (
+        <ResultModal
+          rankings={finalResult.rankings}
+          templates={templates}
+          pointsAwarded={finalResult.pointsAwarded}
+          currentUserId={currentUserId}
+        />
       )}
     </div>
   );

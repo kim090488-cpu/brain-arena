@@ -149,12 +149,15 @@ function MiniChart({
   fell: boolean;
 }) {
   const W = 300;
-  const H = 80;
-  const PAD = 6;
+  const H = 100;
+  const PAD_L = 24;   // Y축 레이블
+  const PAD_R = 6;
+  const PAD_T = 8;
+  const PAD_B = 14;   // X축 레이블
 
   if (history.length < 2) {
     return (
-      <div className="flex h-[80px] items-center justify-center text-[10px] text-zinc-600">
+      <div className="flex h-[100px] items-center justify-center text-[10px] text-zinc-600">
         라운드 1 시작 전
       </div>
     );
@@ -163,12 +166,12 @@ function MiniChart({
   const min = Math.min(...history);
   const max = Math.max(...history);
   const range = max - min || 1;
-  const stepX = (W - 2 * PAD) / Math.max(1, history.length - 1);
+  const stepX = (W - PAD_L - PAD_R) / Math.max(1, history.length - 1);
   const yScale = (v: number) =>
-    H - PAD - ((v - min) / range) * (H - 2 * PAD);
+    H - PAD_B - ((v - min) / range) * (H - PAD_T - PAD_B);
 
   const points = history
-    .map((v, i) => `${PAD + i * stepX},${yScale(v).toFixed(2)}`)
+    .map((v, i) => `${PAD_L + i * stepX},${yScale(v).toFixed(2)}`)
     .join(" ");
 
   const last = history[history.length - 1];
@@ -182,46 +185,69 @@ function MiniChart({
         ? "#f87171"
         : "#60a5fa";
 
-  const lastX = PAD + (history.length - 1) * stepX;
+  const lastX = PAD_L + (history.length - 1) * stepX;
   const lastY = yScale(last);
-
-  // 기준선: 초기가(history[0])
   const baseY = yScale(first);
+  const lastRound = history.length - 1;   // R0가 초기값, R1~Rn이 라운드 종료가
+  const midRound = Math.max(1, Math.round(lastRound / 2));
+  const midX = PAD_L + midRound * stepX;
 
   return (
-    <div className="relative">
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        preserveAspectRatio="none"
-        className="h-[80px] w-full"
-      >
-        {/* 기준선 (라운드 0 가격) */}
-        <line
-          x1={PAD}
-          x2={W - PAD}
-          y1={baseY}
-          y2={baseY}
-          stroke="#52525b"
-          strokeWidth={0.5}
-          strokeDasharray="2 2"
-        />
-        {/* 가격 곡선 */}
-        <polyline
-          points={points}
-          fill="none"
-          stroke={strokeColor}
-          strokeWidth={1.75}
-          strokeLinejoin="round"
-          strokeLinecap="round"
-        />
-        {/* 현재 점 */}
-        <circle cx={lastX} cy={lastY} r={2.5} fill={strokeColor} />
-      </svg>
-      {/* 좌하단: 최저 / 우상단: 최고 */}
-      <div className="pointer-events-none absolute inset-0 flex items-start justify-between px-1 text-[9px] text-zinc-600">
-        <span>min {min}</span>
-        <span>max {max}</span>
-      </div>
-    </div>
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      preserveAspectRatio="none"
+      className="h-[100px] w-full"
+    >
+      {/* Y축 (가격) */}
+      <line x1={PAD_L} x2={PAD_L} y1={PAD_T} y2={H - PAD_B} stroke="#3f3f46" strokeWidth={0.5} />
+      <text x={PAD_L - 3} y={PAD_T + 6} textAnchor="end" fontSize={8} fill="#a1a1aa">
+        {max}
+      </text>
+      <text x={PAD_L - 3} y={H - PAD_B - 2} textAnchor="end" fontSize={8} fill="#a1a1aa">
+        {min}
+      </text>
+      {/* Y축 단위 */}
+      <text x={PAD_L - 3} y={(PAD_T + H - PAD_B) / 2 + 3} textAnchor="end" fontSize={7} fill="#52525b">
+        원
+      </text>
+
+      {/* X축 (라운드) */}
+      <line x1={PAD_L} x2={W - PAD_R} y1={H - PAD_B} y2={H - PAD_B} stroke="#3f3f46" strokeWidth={0.5} />
+      <text x={PAD_L} y={H - 2} textAnchor="start" fontSize={8} fill="#a1a1aa">
+        R0
+      </text>
+      {lastRound >= 4 && (
+        <text x={midX} y={H - 2} textAnchor="middle" fontSize={8} fill="#71717a">
+          R{midRound}
+        </text>
+      )}
+      <text x={W - PAD_R} y={H - 2} textAnchor="end" fontSize={8} fill="#a1a1aa">
+        R{lastRound}
+      </text>
+
+      {/* 기준선 (R0 가격) */}
+      <line
+        x1={PAD_L}
+        x2={W - PAD_R}
+        y1={baseY}
+        y2={baseY}
+        stroke="#52525b"
+        strokeWidth={0.5}
+        strokeDasharray="2 2"
+      />
+
+      {/* 가격 곡선 */}
+      <polyline
+        points={points}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth={1.75}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+
+      {/* 현재 점 */}
+      <circle cx={lastX} cy={lastY} r={2.5} fill={strokeColor} />
+    </svg>
   );
 }
