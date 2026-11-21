@@ -1,8 +1,8 @@
-# Fly.io 앱 설정 — Brain Arena 게임 서버 (Colyseus)
+# Fly.io 앱 설정 — 배플주식게임 서버 (Colyseus)
 # 실제 배포 전에 `fly launch --no-deploy`로 앱 이름/리전 생성 후 아래 값을 조정하세요.
 
-app = "brain-arena-server"   # fly launch로 생성한 앱 이름으로 교체
-primary_region = "nrt"       # 서울(icn)이 없으므로 도쿄 권장. 변경 가능.
+app = "baffle-server"        # fly 전역 unique. 이미 쓰이면 `baffle-server-<본인닉>` 등으로 변경.
+primary_region = "nrt"       # 서울(icn)은 Fly 무료 리전 아님. 도쿄 권장.
 
 [build]
   dockerfile = "Dockerfile"
