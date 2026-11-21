@@ -26,10 +26,14 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
     players.length >= 2 && players.every((p) => p.is_ready || p.user_id === room.host_id);
 
   // Realtime 구독: room_players 변경 감지.
+  //   - 세션 토큰을 명시적으로 realtime에 세팅한 뒤 subscribe (타이밍 race 방지)
   //   - 이벤트 수신 시 전체 재쿼리 (profile JOIN 포함, payload PK 신뢰 안 함)
   //   - revalidatePath와의 레이스는 toggleReady 쪽에서 제거함
   useEffect(() => {
     const supabase = createClient();
+    let cancelled = false;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+
     const reloadAll = async () => {
       const { data: raw } = await supabase
         .from("room_players")
@@ -39,66 +43,81 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
         )
         .eq("room_id", room.id)
         .order("seat_index", { ascending: true });
-      setPlayers((raw as unknown as RoomPlayerRow[] | null) ?? []);
+      if (!cancelled) {
+        setPlayers((raw as unknown as RoomPlayerRow[] | null) ?? []);
+      }
     };
 
-    const channel = supabase
-      .channel(`room:${room.id}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "room_players",
-          filter: `room_id=eq.${room.id}`,
-        },
-        (payload) => {
-          console.log("[realtime] room_players event:", payload.eventType);
-          void reloadAll();
-        },
-      )
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "rooms",
-          filter: `id=eq.${room.id}`,
-        },
-        async (payload) => {
-          console.log("[realtime] rooms UPDATE:", payload.new);
-          const next = payload.new as { status: string };
-          if (next.status !== "in_game") {
-            console.log("[realtime] rooms status !== in_game:", next.status);
-            return;
-          }
+    const init = async () => {
+      // 1) 세션 명시 로드 (Realtime이 unauth 상태로 subscribe되는 걸 방지)
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (cancelled) return;
+      if (sessionData.session?.access_token) {
+        await supabase.realtime.setAuth(sessionData.session.access_token);
+        if (cancelled) return;
+      }
 
-          // game_sessions에서 이 방의 최신 session id를 조회해 이동
-          const { data: session, error } = await supabase
-            .from("game_sessions")
-            .select("id")
-            .eq("room_id", room.id)
-            .is("ended_at", null)
-            .order("started_at", { ascending: false })
-            .limit(1)
-            .maybeSingle();
+      // 2) 채널 구독
+      channel = supabase
+        .channel(`room:${room.id}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "room_players",
+            filter: `room_id=eq.${room.id}`,
+          },
+          (payload) => {
+            console.log("[realtime] room_players event:", payload.eventType);
+            void reloadAll();
+          },
+        )
+        .on(
+          "postgres_changes",
+          {
+            event: "UPDATE",
+            schema: "public",
+            table: "rooms",
+            filter: `id=eq.${room.id}`,
+          },
+          async (payload) => {
+            console.log("[realtime] rooms UPDATE:", payload.new);
+            const next = payload.new as { status: string };
+            if (next.status !== "in_game") {
+              console.log("[realtime] rooms status !== in_game:", next.status);
+              return;
+            }
 
-          console.log("[realtime] game_sessions lookup:", { session, error });
+            const { data: session, error } = await supabase
+              .from("game_sessions")
+              .select("id")
+              .eq("room_id", room.id)
+              .is("ended_at", null)
+              .order("started_at", { ascending: false })
+              .limit(1)
+              .maybeSingle();
 
-          if (session?.id) {
-            console.log("[realtime] navigating to /game/" + session.id);
-            router.push(`/game/${session.id}`);
-          } else {
-            console.warn("[realtime] no game_sessions row for room.id=" + room.id);
-          }
-        },
-      )
-      .subscribe((status, err) => {
-        console.log("[realtime] channel status:", status, err ?? "");
-      });
+            console.log("[realtime] game_sessions lookup:", { session, error });
+
+            if (session?.id) {
+              console.log("[realtime] navigating to /game/" + session.id);
+              router.push(`/game/${session.id}`);
+            } else {
+              console.warn("[realtime] no game_sessions row for room.id=" + room.id);
+            }
+          },
+        )
+        .subscribe((status, err) => {
+          console.log("[realtime] channel status:", status, err ?? "");
+        });
+    };
+
+    void init();
 
     return () => {
-      supabase.removeChannel(channel);
+      cancelled = true;
+      if (channel) supabase.removeChannel(channel);
     };
   }, [room.id, router]);
 
