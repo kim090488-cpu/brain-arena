@@ -109,10 +109,25 @@ export function GameClient({
 
     (async () => {
       try {
-        const room = await client.joinOrCreate("game", {
-          gameId,
-          token: accessToken,
-        });
+        let room: Room | null = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            room = await client.joinOrCreate("game", {
+              gameId,
+              token: accessToken,
+            });
+            break;
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            // 서버가 중복 Room을 감지하고 폐기한 경우 → 잠깐 뒤 재시도하면 기존 Room에 join됨
+            if (msg.includes("duplicate_room_for_session") && attempt < 3) {
+              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+              continue;
+            }
+            throw e;
+          }
+        }
+        if (!room) throw new Error("joinOrCreate failed after retries");
         if (cancelled) {
           room.leave(true);
           return;

@@ -130,6 +130,12 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       initial_price: INITIAL_PRICE,
     });
     if (rulesErr) {
+      if (rulesErr.code === "23505") {
+        // 다른 Room이 이미 같은 session_id로 생성됨 (matchMaker filterBy 레이스).
+        // 이 Room을 폐기하면 Colyseus는 생성 요청을 실패 처리 → 클라이언트가 재시도하면 기존 Room에 join.
+        console.warn(`[baffle:${this.roomId}] duplicate session_id=${session.id}, discarding this room`);
+        throw new Error(`duplicate_room_for_session_${session.id}`);
+      }
       console.error(`[baffle:${this.roomId}] stock_game_rules insert failed:`, rulesErr.message);
     }
 
