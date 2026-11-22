@@ -9,7 +9,11 @@ import { monitor } from "@colyseus/monitor";
 import { BaffleGameRoom } from "./baffle/BaffleGameRoom";
 
 const PORT = Number(process.env.PORT ?? 2567);
-const CORS_ORIGIN = process.env.CORS_ORIGIN ?? "*";
+const CORS_ORIGIN_RAW = process.env.CORS_ORIGIN ?? "*";
+const CORS_ORIGIN: string | string[] =
+  CORS_ORIGIN_RAW === "*"
+    ? "*"
+    : CORS_ORIGIN_RAW.split(",").map((o) => o.trim()).filter(Boolean);
 
 const app = express();
 app.use(cors({ origin: CORS_ORIGIN }));
