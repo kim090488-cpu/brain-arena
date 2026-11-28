@@ -319,7 +319,7 @@ export function GameClient({
       <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">배플주식게임</h1>
+            <h1 className="text-xl font-semibold text-zinc-50">배틀주식게임</h1>
             <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
               {gameId.slice(0, 8)}
             </span>

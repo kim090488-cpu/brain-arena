@@ -2,6 +2,15 @@ import { notFound, redirect } from "next/navigation";
 import { connection } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import GameClientLoader from "./GameClientLoader";
+import WallGoClientLoader from "./wallgo/WallGoClientLoader";
+import SniperClientLoader from "./sniper/SniperClientLoader";
+import RussianClientLoader from "./russian/RussianClientLoader";
+import CubeCountClientLoader from "./cube-count/CubeCountClientLoader";
+import PixelClientLoader from "./pixel/PixelClientLoader";
+import BlackWhiteClientLoader from "./blackwhite/BlackWhiteClientLoader";
+import ArcheryClientLoader from "./archery/ArcheryClientLoader";
+import OmokClientLoader from "./omok/OmokClientLoader";
+import UnknownClientLoader from "./unknown/UnknownClientLoader";
 
 export const instant = false;
 
@@ -43,14 +52,42 @@ export default async function GamePage(props: { params: Params }) {
   const colyseusUrl =
     process.env.NEXT_PUBLIC_COLYSEUS_URL ?? "ws://localhost:2567";
 
-  return (
-    <GameClientLoader
-      gameId={game.id}
-      roomId={game.room_id}
-      accessToken={session.access_token}
-      colyseusUrl={colyseusUrl}
-      currentUserId={user.id}
-      alreadyEnded={!!game.ended_at}
-    />
-  );
+  const commonProps = {
+    gameId: game.id,
+    roomId: game.room_id,
+    accessToken: session.access_token,
+    colyseusUrl,
+    currentUserId: user.id,
+    alreadyEnded: !!game.ended_at,
+  };
+
+  if (game.game_type === "wallgo_v1") {
+    return <WallGoClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "sniper_v1") {
+    return <SniperClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "russian_v1") {
+    return <RussianClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "cubecount_v1") {
+    return <CubeCountClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "pixel_v1") {
+    return <PixelClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "blackwhite_v1") {
+    return <BlackWhiteClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "archery_v1") {
+    return <ArcheryClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "point_omok_v1") {
+    return <OmokClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "unknown_v1") {
+    return <UnknownClientLoader {...commonProps} />;
+  }
+  // 기본(baffle_v1 포함): 기존 로더
+  return <GameClientLoader {...commonProps} />;
 }

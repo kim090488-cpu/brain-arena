@@ -3,6 +3,7 @@ import Link from "next/link";
 import { getCurrentUser } from "@/lib/supabase/user";
 import { createClient } from "@/lib/supabase/server";
 import { AppHeader } from "@/components/AppHeader";
+import { RankingTabs, type RankingFilter } from "./RankingTabs";
 
 export const instant = false;
 
@@ -17,33 +18,130 @@ type RankingRow = {
   win_rate: number;
 };
 
-export default async function RankingPage() {
+type GameResultRow = {
+  user_id: string;
+  rank: number;
+  points_awarded: number;
+  user:
+    | { username: string | null; level: number | null }
+    | Array<{ username: string | null; level: number | null }>
+    | null;
+};
+
+const VALID: ReadonlySet<string> = new Set([
+  "all",
+  "baffle_v1",
+  "wallgo_v1",
+  "sniper_v1",
+  "russian_v1",
+  "cubecount_v1",
+  "pixel_v1",
+  "blackwhite_v1",
+  "archery_v1",
+  "point_omok_v1",
+  "unknown_v1",
+]);
+
+const GAME_LABEL: Record<string, string> = {
+  baffle_v1: "배틀주식",
+  wallgo_v1: "벽바둑",
+  sniper_v1: "스나이퍼 홀덤",
+  russian_v1: "러시안 룰렛",
+  cubecount_v1: "큐브 세기",
+  pixel_v1: "픽셀 넘버",
+  blackwhite_v1: "흑과 백",
+  archery_v1: "수식 양궁",
+  point_omok_v1: "포인트 오목",
+  unknown_v1: "언노운",
+};
+
+export default async function RankingPage(props: {
+  searchParams: Promise<{ game?: string }>;
+}) {
   await connection();
   const current = await getCurrentUser();
   const supabase = await createClient();
 
-  const { data: rows } = await supabase
-    .from("ranking_by_points")
-    .select(
-      "user_id, username, level, total_points, games_played, wins, losses, win_rate",
-    )
-    .limit(100);
+  const { game } = await props.searchParams;
+  const filter: RankingFilter = (game && VALID.has(game) ? game : "all") as RankingFilter;
+  const isAll = filter === "all";
 
-  const list = (rows ?? []) as RankingRow[];
+  let list: RankingRow[] = [];
+
+  if (isAll) {
+    // 종합: profiles 뷰 재사용
+    const { data } = await supabase
+      .from("ranking_by_points")
+      .select("user_id, username, level, total_points, games_played, wins, losses, win_rate")
+      .limit(100);
+    list = (data ?? []) as RankingRow[];
+  } else {
+    // 게임별: game_session_results를 game_sessions.game_type로 필터, user별 집계
+    const { data } = await supabase
+      .from("game_session_results")
+      .select(
+        `user_id, rank, points_awarded,
+         session:game_sessions!inner(game_type, ended_at),
+         user:profiles!game_session_results_user_id_fkey(username, level)`,
+      )
+      .eq("session.game_type", filter)
+      .not("session.ended_at", "is", null)
+      .limit(5000);
+    const rows = (data as unknown as GameResultRow[] | null) ?? [];
+
+    const agg = new Map<
+      string,
+      { username: string; level: number; points: number; games: number; wins: number; losses: number }
+    >();
+    for (const r of rows) {
+      const u = Array.isArray(r.user) ? r.user[0] : r.user;
+      const prev = agg.get(r.user_id) ?? {
+        username: u?.username ?? "익명",
+        level: u?.level ?? 1,
+        points: 0,
+        games: 0,
+        wins: 0,
+        losses: 0,
+      };
+      prev.points += r.points_awarded;
+      prev.games += 1;
+      if (r.rank === 1) prev.wins += 1;
+      else prev.losses += 1;
+      agg.set(r.user_id, prev);
+    }
+    list = [...agg.entries()]
+      .map(([user_id, v]) => ({
+        user_id,
+        username: v.username,
+        level: v.level,
+        total_points: v.points,
+        games_played: v.games,
+        wins: v.wins,
+        losses: v.losses,
+        win_rate: v.games > 0 ? Math.round((v.wins / v.games) * 100) : 0,
+      }))
+      .sort((a, b) => b.total_points - a.total_points)
+      .slice(0, 100);
+  }
+
   const myRow = current ? list.find((r) => r.user_id === current.user.id) : undefined;
+  const title = isAll ? "종합 랭킹" : `${GAME_LABEL[filter] ?? filter} 랭킹`;
+  const subtitle = isAll
+    ? "모든 게임 누적 포인트 기준 Top 100"
+    : `${GAME_LABEL[filter] ?? filter} 게임 포인트 기준 Top 100`;
 
   return (
     <div className="flex flex-1 flex-col">
       <AppHeader profile={current?.profile} email={current?.user.email} />
 
       <main className="mx-auto w-full max-w-4xl flex-1 px-6 py-8">
-        <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
           <div>
-            <p className="text-xs uppercase tracking-[0.3em] text-cyan-400/80">Platform Ranking</p>
-            <h1 className="mt-1 text-2xl font-semibold text-zinc-50">종합 랭킹</h1>
-            <p className="mt-1 text-sm text-zinc-400">
-              모든 게임 누적 포인트 기준 Top 100
+            <p className="text-xs uppercase tracking-[0.3em] text-cyan-400/80">
+              {isAll ? "Platform Ranking" : "Game Ranking"}
             </p>
+            <h1 className="mt-1 text-2xl font-semibold text-zinc-50">{title}</h1>
+            <p className="mt-1 text-sm text-zinc-400">{subtitle}</p>
           </div>
           <Link
             href="/lobby"
@@ -52,6 +150,8 @@ export default async function RankingPage() {
             로비로
           </Link>
         </div>
+
+        <RankingTabs current={filter} />
 
         {myRow && myRow.games_played > 0 && (
           <div className="mb-4 rounded-xl border border-cyan-400/40 bg-cyan-500/5 p-3 text-sm text-cyan-100">

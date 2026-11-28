@@ -156,12 +156,34 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
     return players.find((p) => p.seat_index === idx) ?? null;
   });
 
+  const gameMeta: Record<string, { label: string; cls: string }> = {
+    baffle_v1: { label: "배틀주식", cls: "bg-cyan-500/10 text-cyan-300 border-cyan-400/30" },
+    wallgo_v1: { label: "벽바둑", cls: "bg-amber-500/10 text-amber-300 border-amber-400/30" },
+    sniper_v1: { label: "스나이퍼 홀덤", cls: "bg-rose-500/10 text-rose-300 border-rose-400/30" },
+    russian_v1: { label: "러시안 룰렛", cls: "bg-purple-500/10 text-purple-300 border-purple-400/30" },
+    cubecount_v1: { label: "큐브 세기", cls: "bg-emerald-500/10 text-emerald-300 border-emerald-400/30" },
+    pixel_v1: { label: "픽셀 넘버", cls: "bg-fuchsia-500/10 text-fuchsia-300 border-fuchsia-400/30" },
+    blackwhite_v1: { label: "흑과 백", cls: "bg-white/5 text-zinc-100 border-white/20" },
+    archery_v1: { label: "수식 양궁", cls: "bg-amber-500/10 text-amber-200 border-amber-400/30" },
+    point_omok_v1: { label: "포인트 오목", cls: "bg-indigo-500/10 text-indigo-200 border-indigo-400/30" },
+    unknown_v1: { label: "언노운", cls: "bg-teal-500/10 text-teal-200 border-teal-400/30" },
+  };
+  const game = gameMeta[room.game_type] ?? {
+    label: room.game_type,
+    cls: "bg-white/5 text-zinc-300 border-white/10",
+  };
+
   return (
     <div className="mx-auto w-full max-w-5xl flex-1 px-6 py-8">
       {/* 헤더 */}
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-zinc-50">{room.name}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-zinc-50">{room.name}</h1>
+            <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${game.cls}`}>
+              {game.label}
+            </span>
+          </div>
           <p className="mt-1 text-sm text-zinc-400">
             {players.length} / {room.max_players} 명 대기 중
           </p>

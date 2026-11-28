@@ -22,7 +22,16 @@ type Row = {
 };
 
 const GAME_TYPE_LABEL: Record<string, string> = {
-  baffle_v1: "배플주식",
+  baffle_v1: "배틀주식",
+  wallgo_v1: "벽바둑",
+  sniper_v1: "스나이퍼 홀덤",
+  russian_v1: "러시안 룰렛",
+  cubecount_v1: "큐브 세기",
+  pixel_v1: "픽셀 넘버",
+  blackwhite_v1: "흑과 백",
+  archery_v1: "수식 양궁",
+  point_omok_v1: "포인트 오목",
+  unknown_v1: "언노운",
 };
 
 export default async function HistoryPage() {
@@ -109,7 +118,7 @@ export default async function HistoryPage() {
                   <th className="px-3 py-2.5 text-left">게임</th>
                   <th className="px-3 py-2.5 text-right">인원</th>
                   <th className="px-3 py-2.5 text-right">등수</th>
-                  <th className="px-3 py-2.5 text-right">총자산</th>
+                  <th className="px-3 py-2.5 text-right">최종 점수</th>
                   <th className="px-3 py-2.5 text-right">포인트</th>
                 </tr>
               </thead>

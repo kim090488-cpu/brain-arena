@@ -16,6 +16,7 @@ export type RoomInfo = {
   host_id: string;
   max_players: number;
   status: string;
+  game_type: string;
 };
 
 export type RoomPlayerRow = {
@@ -44,7 +45,7 @@ export default async function RoomPage(props: {
   // 방 존재 확인
   const { data: room } = await supabase
     .from("rooms")
-    .select("id, code, name, host_id, max_players, status")
+    .select("id, code, name, host_id, max_players, status, game_type")
     .eq("id", roomId)
     .maybeSingle<RoomInfo>();
 

@@ -1,0 +1,703 @@
+import { Client, Delayed, Room } from "colyseus";
+import {
+  BlackWhitePlayerState,
+  BlackWhiteState,
+} from "./schema/BlackWhiteState";
+import { getServiceClient } from "../lib/supabase";
+import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { ALL_TILES, colorOf, TILES_PER_PLAYER, type Tile } from "./rules/tiles";
+import {
+  finalWinner,
+  isGameOver,
+  judge,
+  nextLeader,
+  type RoundResult,
+} from "./rules/judge";
+import { pickRandomRemaining, validateSubmit } from "./rules/validate";
+
+type CreateOptions = { gameId: string };
+type JoinOptions = { token: string };
+
+const TOTAL_ROUNDS = 9;
+const TURN_SECONDS = 30;
+const RESOLVED_FLASH_MS = 1500;
+
+type Side = "a" | "b";
+
+/**
+ * 흑과 백 룸(blackwhite_v1).
+ * 2인 전용. 서버가 숫자/판정/타이머 전부 관리. state에는 색/결과만.
+ *
+ * 흐름:
+ *   waiting (2인 접속) → playing (9라운드) → ended
+ *   각 라운드: leader_submit → follower_submit → resolved(1.5초) → 다음
+ */
+export class BlackWhiteRoom extends Room<BlackWhiteState> {
+  state = new BlackWhiteState();
+  maxClients = 2;
+  autoDispose = true;
+
+  private playerOrder: string[] = []; // [aUserId, bUserId]
+  /** 서버 메모리 전용: 각 플레이어가 라운드별로 실제로 낸 숫자. state에 올리지 않음. */
+  private privatePlays: Record<Side, (Tile | null)[]> = { a: [], b: [] };
+  /** 각 플레이어가 지금까지 사용한 타일 집합. */
+  private usedTiles: Record<Side, Set<Tile>> = { a: new Set(), b: new Set() };
+  /** 이번 라운드에 제출된 숫자(resolve 전까지 서버만 보유). */
+  private currentPending: Record<Side, Tile | null> = { a: null, b: null };
+
+  private turnTimer?: Delayed;
+  private resolvedTimer?: Delayed;
+  private started = false;
+  private finalized = false;
+  private historyLog: Array<{
+    round: number;
+    leader: Side;
+    aTile: Tile | null;
+    bTile: Tile | null;
+    result: RoundResult | null;
+  }> = [];
+
+  async onCreate(options: CreateOptions) {
+    if (!options?.gameId) throw new Error("gameId is required");
+
+    const sb = getServiceClient();
+    const { data: session, error } = await sb
+      .from("game_sessions")
+      .select("id, room_id, game_type, player_order, started_at, ended_at")
+      .eq("id", options.gameId)
+      .maybeSingle();
+
+    if (error) throw new Error(`load session failed: ${error.message}`);
+    if (!session) throw new Error(`session ${options.gameId} not found`);
+    if (session.ended_at) throw new Error(`session ${options.gameId} already ended`);
+    if (session.game_type !== "blackwhite_v1") {
+      throw new Error(`unexpected game_type: ${session.game_type}`);
+    }
+
+    this.playerOrder = (session.player_order ?? []) as string[];
+    if (this.playerOrder.length !== 2) {
+      throw new Error(`blackwhite requires exactly 2 players, got ${this.playerOrder.length}`);
+    }
+
+    // 1라운드 선 랜덤
+    const leaderIdx = Math.random() < 0.5 ? 0 : 1;
+    const firstLeader: Side = leaderIdx === 0 ? "a" : "b";
+
+    this.state.sessionId = session.id;
+    this.state.roomId = session.room_id;
+    this.state.phase = "waiting";
+    this.state.totalRounds = TOTAL_ROUNDS;
+    this.state.turnSeconds = TURN_SECONDS;
+    this.state.leaderSide = firstLeader;
+    this.state.roundPhase = "leader_submit";
+    for (const uid of this.playerOrder) this.state.playerOrder.push(uid);
+
+    this.setMetadata({ gameId: session.id, roomId: session.room_id });
+
+    const { error: bgErr } = await sb.from("blackwhite_games").insert({
+      session_id: session.id,
+      first_leader_side: firstLeader,
+    });
+    if (bgErr) {
+      if (bgErr.code === "23505") {
+        console.warn(
+          `[blackwhite:${this.roomId}] duplicate session_id=${session.id}, discarding this room`,
+        );
+        throw new Error(`duplicate_room_for_session_${session.id}`);
+      }
+      console.error(`[blackwhite:${this.roomId}] blackwhite_games insert failed:`, bgErr.message);
+    }
+
+    this.onMessage("ping", (c) => c.send("pong", { ts: Date.now() }));
+    this.onMessage("submit", (c, p) => this.handleSubmit(c, p));
+    this.onMessage("rematch", (c, _p) => this.handleRematch(c));
+
+    console.log(
+      `[blackwhite:${this.roomId}] created session=${session.id} first_leader=${firstLeader}`,
+    );
+  }
+
+  async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
+    if (!options?.token) throw new Error("token is required");
+    return await verifySupabaseJwt(options.token);
+  }
+
+  async onJoin(client: Client, _options: JoinOptions, auth: VerifiedUser) {
+    const idx = this.playerOrder.indexOf(auth.userId);
+    if (idx === -1) throw new Error("not a participant of this session");
+
+    client.userData = { userId: auth.userId };
+
+    const existing = this.state.players.get(auth.userId);
+    if (existing) {
+      existing.connected = true;
+      return;
+    }
+
+    const sb = getServiceClient();
+    const { data: profile } = await sb
+      .from("profiles")
+      .select("username, avatar_url")
+      .eq("id", auth.userId)
+      .maybeSingle();
+
+    const side: Side = idx === 0 ? "a" : "b";
+    const p = new BlackWhitePlayerState();
+    p.userId = auth.userId;
+    p.nickname = profile?.username ?? `player-${auth.userId.slice(0, 4)}`;
+    p.avatarUrl = profile?.avatar_url ?? "";
+    p.side = side;
+    p.connected = true;
+    this.state.players.set(auth.userId, p);
+
+    console.log(
+      `[blackwhite:${this.roomId}] join ${p.nickname} side=${side} total=${this.state.players.size}/2`,
+    );
+
+    if (!this.started && this.state.players.size === 2) {
+      this.started = true;
+      this.startRound(1);
+    }
+  }
+
+  async onLeave(client: Client, consented: boolean) {
+    const userId = this.userIdOf(client);
+    if (!userId) return;
+    const p = this.state.players.get(userId);
+    if (!p) return;
+
+    p.connected = false;
+    console.log(
+      `[blackwhite:${this.roomId}] leave ${p.nickname}(${userId.slice(0, 8)}) consented=${consented}`,
+    );
+    if (consented) return;
+
+    try {
+      await this.allowReconnection(client, 60);
+      const q = this.state.players.get(userId);
+      if (q) q.connected = true;
+    } catch {
+      console.log(`[blackwhite:${this.roomId}] reconnection timeout ${p.nickname} → forfeit`);
+      if (this.state.phase === "playing") {
+        void this.endGame("forfeit", userId);
+      }
+    }
+  }
+
+  onDispose() {
+    this.clearTurnTimer();
+    this.clearResolvedTimer();
+    console.log(`[blackwhite:${this.roomId}] disposed session=${this.state.sessionId}`);
+
+    if (!this.finalized && this.state.sessionId) {
+      const sb = getServiceClient();
+      const now = new Date().toISOString();
+      void sb
+        .from("game_sessions")
+        .update({ ended_at: now })
+        .eq("id", this.state.sessionId)
+        .is("ended_at", null)
+        .then(({ error }) => {
+          if (error) console.error(`[blackwhite:${this.roomId}] abandon session:`, error.message);
+        });
+      void sb
+        .from("rooms")
+        .update({ status: "abandoned", finished_at: now })
+        .eq("id", this.state.roomId)
+        .eq("status", "in_game")
+        .then(({ error }) => {
+          if (error) console.error(`[blackwhite:${this.roomId}] abandon room:`, error.message);
+        });
+    }
+  }
+
+  // ------------------------------------------------------------
+  // 흐름
+  // ------------------------------------------------------------
+
+  private startRound(round: number) {
+    this.clearTurnTimer();
+    this.clearResolvedTimer();
+
+    if (round > this.state.totalRounds) {
+      void this.endGame("complete", null);
+      return;
+    }
+
+    this.state.phase = "playing";
+    this.state.currentRound = round;
+    this.state.roundPhase = "leader_submit";
+    this.state.leaderColor = "";
+    this.state.followerColor = "";
+    this.currentPending = { a: null, b: null };
+
+    // 매 라운드 submittedThisRound 리셋
+    this.state.players.forEach((p) => {
+      p.submittedThisRound = false;
+    });
+
+    this.armTurnTimer();
+    this.broadcast("round_started", {
+      round,
+      leaderSide: this.state.leaderSide,
+      deadline: this.state.turnDeadline,
+    });
+    console.log(`[blackwhite:${this.roomId}] round ${round} leader=${this.state.leaderSide}`);
+  }
+
+  private armTurnTimer() {
+    this.clearTurnTimer();
+    const now = Date.now();
+    this.state.turnStartedAt = now;
+    this.state.turnDeadline = now + TURN_SECONDS * 1000;
+    this.turnTimer = this.clock.setTimeout(() => {
+      this.handleTurnTimeout();
+    }, TURN_SECONDS * 1000);
+  }
+
+  private clearTurnTimer() {
+    this.turnTimer?.clear();
+    this.turnTimer = undefined;
+  }
+
+  private clearResolvedTimer() {
+    this.resolvedTimer?.clear();
+    this.resolvedTimer = undefined;
+  }
+
+  /** 턴 타임아웃: 아직 제출 안 한 쪽이 랜덤 자동 제출. */
+  private handleTurnTimeout() {
+    if (this.state.phase !== "playing") return;
+
+    const pending: Side[] = [];
+    if (this.state.roundPhase === "leader_submit") {
+      pending.push(this.state.leaderSide as Side);
+    } else if (this.state.roundPhase === "follower_submit") {
+      pending.push(this.otherSide(this.state.leaderSide as Side));
+    } else return;
+
+    for (const side of pending) {
+      if (this.currentPending[side] !== null) continue;
+      const used = [...this.usedTiles[side]];
+      const pick = pickRandomRemaining(used);
+      if (pick === null) continue;
+      this.applyPending(side, pick, true);
+    }
+  }
+
+  /** 서버 내부: side가 낸 타일을 반영. 자동/수동 공통. */
+  private applyPending(side: Side, tile: Tile, auto: boolean) {
+    this.currentPending[side] = tile;
+    this.usedTiles[side].add(tile);
+    const userId = this.playerOrder[side === "a" ? 0 : 1];
+    const player = this.state.players.get(userId);
+    if (player) {
+      player.usedCount += 1;
+      if (colorOf(tile) === "black") player.blackLeft -= 1;
+      else player.whiteLeft -= 1;
+      player.submittedThisRound = true;
+    }
+
+    if (side === this.state.leaderSide) {
+      this.state.leaderColor = colorOf(tile);
+      this.state.roundPhase = "follower_submit";
+      this.broadcast("leader_submitted", {
+        round: this.state.currentRound,
+        color: this.state.leaderColor,
+        auto,
+      });
+      // 후 입장에선 새 턴 타이머가 다시 돌아간다(총 30초로 리셋).
+      this.armTurnTimer();
+    } else {
+      this.state.followerColor = colorOf(tile);
+      this.resolveRound();
+    }
+  }
+
+  private resolveRound() {
+    this.clearTurnTimer();
+    const aTile = this.currentPending.a;
+    const bTile = this.currentPending.b;
+    if (aTile === null || bTile === null) {
+      // 안전장치: 양쪽 다 있어야 함
+      return;
+    }
+    const result = judge(aTile, bTile);
+    this.state.lastResult = result;
+    this.state.lastRound = this.state.currentRound;
+
+    // 점수 반영
+    const aPlayer = this.state.players.get(this.playerOrder[0]);
+    const bPlayer = this.state.players.get(this.playerOrder[1]);
+    if (result === "a_win" && aPlayer) aPlayer.score += 1;
+    if (result === "b_win" && bPlayer) bPlayer.score += 1;
+
+    // history 기록(서버 전용)
+    this.privatePlays.a.push(aTile);
+    this.privatePlays.b.push(bTile);
+    this.historyLog.push({
+      round: this.state.currentRound,
+      leader: this.state.leaderSide as Side,
+      aTile,
+      bTile,
+      result,
+    });
+
+    this.state.roundPhase = "resolved";
+    this.broadcast("round_resolved", {
+      round: this.state.currentRound,
+      result,
+      aColor: colorOf(aTile),
+      bColor: colorOf(bTile),
+      aScore: aPlayer?.score ?? 0,
+      bScore: bPlayer?.score ?? 0,
+      // ⚠ aTile/bTile 숫자는 종료 시까지 전송하지 않는다.
+    });
+
+    // 다음 선 결정
+    this.state.leaderSide = nextLeader(this.state.leaderSide as Side, result);
+
+    // 종료 체크
+    const aScore = aPlayer?.score ?? 0;
+    const bScore = bPlayer?.score ?? 0;
+    const completedRounds = this.state.currentRound;
+    const gameOver = isGameOver(aScore, bScore, completedRounds, this.state.totalRounds);
+    const nextRound = completedRounds + 1;
+    this.resolvedTimer = this.clock.setTimeout(() => {
+      if (gameOver) {
+        void this.endGame(
+          completedRounds >= this.state.totalRounds ? "complete" : "early",
+          null,
+        );
+      } else {
+        this.startRound(nextRound);
+      }
+    }, RESOLVED_FLASH_MS);
+  }
+
+  // ------------------------------------------------------------
+  // 메시지
+  // ------------------------------------------------------------
+
+  private handleSubmit(client: Client, payload: unknown) {
+    const userId = this.userIdOf(client);
+    if (!userId) return;
+    if (this.state.phase !== "playing") {
+      client.send("submit_rejected", { reason: "지금은 제출할 수 없습니다." });
+      return;
+    }
+    const player = this.state.players.get(userId);
+    if (!player) return;
+    const side = player.side as Side;
+
+    // 자기 차례인지 확인
+    const expectingLeader = this.state.roundPhase === "leader_submit";
+    const expectingFollower = this.state.roundPhase === "follower_submit";
+    if (expectingLeader && side !== this.state.leaderSide) {
+      client.send("submit_rejected", { reason: "선 플레이어의 제출을 기다리는 중입니다." });
+      return;
+    }
+    if (expectingFollower && side === this.state.leaderSide) {
+      client.send("submit_rejected", { reason: "상대의 제출을 기다리는 중입니다." });
+      return;
+    }
+    if (!expectingLeader && !expectingFollower) {
+      client.send("submit_rejected", { reason: "지금은 제출 단계가 아닙니다." });
+      return;
+    }
+    if (this.currentPending[side] !== null) {
+      client.send("submit_rejected", { reason: "이미 이번 라운드에 제출했습니다." });
+      return;
+    }
+
+    const tileIn = parseSubmitTile(payload);
+    const used = [...this.usedTiles[side]];
+    const v = validateSubmit(tileIn, used);
+    if (!v.ok) {
+      client.send("submit_rejected", { reason: this.friendlyError(v.error) });
+      return;
+    }
+
+    this.applyPending(side, v.tile, false);
+  }
+
+  private handleRematch(client: Client) {
+    const userId = this.userIdOf(client);
+    if (!userId) return;
+    if (this.state.phase !== "ended") {
+      client.send("submit_rejected", { reason: "게임이 끝난 뒤 재대결 가능합니다." });
+      return;
+    }
+    const player = this.state.players.get(userId);
+    if (!player) return;
+    if (player.rematchRequested) return;
+    player.rematchRequested = true;
+    this.broadcast("rematch_update", {
+      byUserId: userId,
+      allReady: [...this.state.players.values()].every((p) => p.rematchRequested),
+    });
+    // 실제 새 세션 생성은 클라이언트가 서버액션으로 처리.
+    // 양쪽 rematchRequested가 true가 되면 클라가 UI를 "방장이 새 방 만들기"로 전환.
+  }
+
+  // ------------------------------------------------------------
+  // 종료
+  // ------------------------------------------------------------
+
+  private async endGame(reason: "complete" | "early" | "forfeit", forfeitUserId: string | null) {
+    if (this.finalized) return;
+    this.finalized = true;
+    this.clearTurnTimer();
+    this.clearResolvedTimer();
+    this.state.phase = "ended";
+    this.state.endReason = reason;
+
+    const aUser = this.playerOrder[0];
+    const bUser = this.playerOrder[1];
+    const a = this.state.players.get(aUser);
+    const b = this.state.players.get(bUser);
+
+    let winnerSide: Side | "draw";
+    if (reason === "forfeit") {
+      winnerSide = forfeitUserId === aUser ? "b" : "a";
+    } else {
+      winnerSide = finalWinner(a?.score ?? 0, b?.score ?? 0);
+    }
+    const winnerUserId =
+      winnerSide === "draw" ? "" : winnerSide === "a" ? aUser : bUser;
+    this.state.winnerId = winnerUserId;
+
+    // ⚠ 종료 시점에 **한 번만** 숫자 기록 공개
+    const history = this.historyLog.map((h) => ({
+      round: h.round,
+      leader: h.leader,
+      aTile: h.aTile,
+      bTile: h.bTile,
+      result: h.result,
+    }));
+
+    let pointsAwarded: Array<{ userId: string; pointsAwarded: number }> = [];
+    try {
+      pointsAwarded = await this.persistEnd(winnerSide, winnerUserId, history);
+    } catch (e) {
+      console.error(`[blackwhite:${this.roomId}] persist failed:`, e);
+    }
+
+    // 대회 라운드 소속이면 자동 집계 트리거 (Phase T2). 일반 방이면 no-op.
+    void maybeAutoResolveRound(this.state.sessionId).catch((e) =>
+      console.error(`[blackwhite:${this.roomId}] auto-resolve failed:`, e),
+    );
+
+    this.broadcast("game_ended", {
+      reason,
+      winnerUserId: winnerUserId || null,
+      aScore: a?.score ?? 0,
+      bScore: b?.score ?? 0,
+      history,
+      pointsAwarded,
+    });
+
+    // autoDispose=true라 재대결용으로는 쓸 수 없지만, 디스커넥트 전 잠시 state ended 유지
+    this.clock.setTimeout(() => this.disconnect(), 30_000);
+  }
+
+  private async persistEnd(
+    winnerSide: Side | "draw",
+    winnerUserId: string,
+    history: Array<{
+      round: number;
+      leader: Side;
+      aTile: Tile | null;
+      bTile: Tile | null;
+      result: RoundResult | null;
+    }>,
+  ): Promise<Array<{ userId: string; pointsAwarded: number }>> {
+    const sb = getServiceClient();
+    const now = new Date().toISOString();
+    const aUser = this.playerOrder[0];
+    const bUser = this.playerOrder[1];
+    const a = this.state.players.get(aUser);
+    const b = this.state.players.get(bUser);
+    const aScore = a?.score ?? 0;
+    const bScore = b?.score ?? 0;
+
+    // 포인트 공식: 2인 → scale = 1 + 0.1*(2-2) = 1. 승 100, 패 70. 무승부는 둘 다 70.
+    const resultRows: Array<{
+      session_id: string;
+      user_id: string;
+      rank: number;
+      points_awarded: number;
+      final_score: number;
+      payload: Record<string, unknown>;
+    }> = [];
+    if (winnerSide === "draw") {
+      resultRows.push(
+        {
+          session_id: this.state.sessionId,
+          user_id: aUser,
+          rank: 1,
+          points_awarded: 70,
+          final_score: aScore,
+          payload: { side: "a", draw: true },
+        },
+        {
+          session_id: this.state.sessionId,
+          user_id: bUser,
+          rank: 1,
+          points_awarded: 70,
+          final_score: bScore,
+          payload: { side: "b", draw: true },
+        },
+      );
+    } else {
+      const loserUser = winnerUserId === aUser ? bUser : aUser;
+      const winnerScore = winnerUserId === aUser ? aScore : bScore;
+      const loserScore = winnerUserId === aUser ? bScore : aScore;
+      resultRows.push(
+        {
+          session_id: this.state.sessionId,
+          user_id: winnerUserId,
+          rank: 1,
+          points_awarded: 100,
+          final_score: winnerScore,
+          payload: { side: winnerSide },
+        },
+        {
+          session_id: this.state.sessionId,
+          user_id: loserUser,
+          rank: 2,
+          points_awarded: 70,
+          final_score: loserScore,
+          payload: { side: winnerSide === "a" ? "b" : "a" },
+        },
+      );
+    }
+
+    // 1) game_sessions
+    {
+      const { error } = await sb
+        .from("game_sessions")
+        .update({ ended_at: now, winner_id: winnerUserId || null })
+        .eq("id", this.state.sessionId);
+      if (error) console.error(`[blackwhite:${this.roomId}] game_sessions update:`, error.message);
+    }
+
+    // 2) game_session_results
+    {
+      const { error } = await sb.from("game_session_results").insert(resultRows);
+      if (error)
+        console.error(`[blackwhite:${this.roomId}] game_session_results insert:`, error.message);
+    }
+
+    // 3) blackwhite_games final + 숫자 기록
+    {
+      const final_a_plays = this.privatePlays.a;
+      const final_b_plays = this.privatePlays.b;
+      const { error } = await sb
+        .from("blackwhite_games")
+        .update({
+          final_a_plays,
+          final_b_plays,
+          final_score_a: aScore,
+          final_score_b: bScore,
+          ended_at: now,
+        })
+        .eq("session_id", this.state.sessionId);
+      if (error) console.error(`[blackwhite:${this.roomId}] blackwhite_games update:`, error.message);
+    }
+
+    // 4) blackwhite_rounds (라운드별 숫자 공개)
+    {
+      const rows = history.map((h) => ({
+        session_id: this.state.sessionId,
+        round: h.round,
+        leader_side: h.leader,
+        a_tile: h.aTile,
+        b_tile: h.bTile,
+        result: h.result,
+      }));
+      if (rows.length > 0) {
+        const { error } = await sb.from("blackwhite_rounds").insert(rows);
+        if (error)
+          console.error(`[blackwhite:${this.roomId}] blackwhite_rounds insert:`, error.message);
+      }
+    }
+
+    // 5) rooms
+    {
+      const { error } = await sb
+        .from("rooms")
+        .update({ status: "finished", finished_at: now })
+        .eq("id", this.state.roomId);
+      if (error) console.error(`[blackwhite:${this.roomId}] rooms update:`, error.message);
+    }
+
+    // 6) profiles
+    for (const r of resultRows) {
+      const isWinner = r.rank === 1 && winnerSide !== "draw";
+      const isDraw = winnerSide === "draw";
+      const { data: prof } = await sb
+        .from("profiles")
+        .select("total_points, wins, losses, games_played")
+        .eq("id", r.user_id)
+        .maybeSingle();
+      if (!prof) continue;
+      const { error } = await sb
+        .from("profiles")
+        .update({
+          total_points: prof.total_points + r.points_awarded,
+          wins: prof.wins + (isWinner ? 1 : 0),
+          losses: prof.losses + (!isWinner && !isDraw ? 1 : 0),
+          games_played: prof.games_played + 1,
+        })
+        .eq("id", r.user_id);
+      if (error)
+        console.error(`[blackwhite:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+    }
+
+    console.log(
+      `[blackwhite:${this.roomId}] persist complete winner=${winnerSide} rounds=${history.length}`,
+    );
+    return resultRows.map((r) => ({ userId: r.user_id, pointsAwarded: r.points_awarded }));
+  }
+
+  // ------------------------------------------------------------
+  // 유틸
+  // ------------------------------------------------------------
+
+  private otherSide(s: Side): Side {
+    return s === "a" ? "b" : "a";
+  }
+
+  private userIdOf(client: Client): string | undefined {
+    return (client.userData as { userId?: string } | undefined)?.userId;
+  }
+
+  private friendlyError(code: string): string {
+    switch (code) {
+      case "invalid_range":
+        return "타일 번호가 잘못됐습니다.";
+      case "already_used":
+        return "이미 낸 타일입니다.";
+      case "tile_not_in_hand":
+        return "보유하지 않은 타일입니다.";
+      default:
+        return "제출이 거부됐습니다.";
+    }
+  }
+}
+
+// ----------------------------------------------------------------
+// payload 파서
+// ----------------------------------------------------------------
+
+function parseSubmitTile(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object") return null;
+  const p = payload as Record<string, unknown>;
+  return p.tile;
+}
+
+/* unused import marker to keep TS strict clean */
+void ALL_TILES;
+void TILES_PER_PLAYER;

@@ -2,7 +2,7 @@ import Link from "next/link";
 import { signOut } from "@/app/auth/actions";
 import type { Profile } from "@/lib/supabase/user";
 
-const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME ?? "배플 주식게임";
+const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME ?? "배틀 주식게임";
 
 type Props = {
   profile?: Profile | null;
@@ -36,6 +36,12 @@ export function AppHeader({ profile, email }: Props) {
               className="rounded-md px-2 py-1.5 text-zinc-300 transition hover:bg-white/5 sm:px-3"
             >
               로비
+            </Link>
+            <Link
+              href="/tournaments"
+              className="rounded-md px-2 py-1.5 text-zinc-300 transition hover:bg-white/5 sm:px-3"
+            >
+              대회
             </Link>
             <Link
               href="/history"

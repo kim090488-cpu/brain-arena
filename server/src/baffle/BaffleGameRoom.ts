@@ -2,6 +2,7 @@ import { Client, Delayed, Room } from "colyseus";
 import { BaffleGameState, BafflePlayerState, SymbolState } from "./schema/BaffleGameState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
 import { generateBalancedRuleSet } from "./rules/balance";
 import {
   SYMBOLS,
@@ -468,6 +469,10 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     } catch (e) {
       console.error(`[baffle:${this.roomId}] persist failed:`, e);
     }
+
+    void maybeAutoResolveRound(this.state.sessionId).catch((e) =>
+      console.error(`[baffle:${this.roomId}] auto-resolve failed:`, e),
+    );
 
     this.broadcast("game_ended", {
       rankings: this.rankings(),
