@@ -12,16 +12,23 @@ import {
 } from "./rules/cube";
 import {
   boardSizeForPlayers,
-  countColorIn3x3,
   generateBoard,
   hasThreeInLine,
   inBounds,
   perimeterCells,
   stepOf,
-  uniqueColorsIn3x3,
   type BoardGrid,
   type CellColor,
 } from "./rules/board";
+import {
+  colorChangeCandidates,
+  defaultExileDestination,
+  exileCandidates,
+  moveOtherTargets,
+  pickDirectionToward,
+  shouldExile as pureShouldExile,
+  type PlayerSnapshot,
+} from "./rules/choice";
 
 type CreateOptions = { gameId: string };
 type JoinOptions = { token: string };
@@ -61,6 +68,19 @@ export class UnknownRoom extends Room<UnknownState> {
   /** 이번 턴을 유발한 플레이어(현재 턴 소유자)의 userId. */
   private turnPlayerId = "";
   private phaseTimer?: Delayed;
+  /**
+   * 턴 효과 체인의 다음 처리 단계.
+   *   1: 룰 1 (본인 추방)
+   *   2: 룰 4/5 (색 변경)
+   *   3: 룰 6/7 (다른 말 이동)
+   *   4: 룰 8 (추가 이동)
+   *   5: 턴 종료
+   * 0 은 "체인 없음" (초기값 / 추가 이동 대기 중).
+   */
+  private pendingPhaseStep = 0;
+
+  /** 선택 UI timeout (ms). 타임아웃 시 기본값으로 자동 적용. */
+  private static readonly CHOICE_TIMEOUT_MS = 15_000;
 
   async onCreate(options: CreateOptions) {
     if (!options?.gameId) throw new Error("gameId is required");
@@ -246,9 +266,19 @@ export class UnknownRoom extends Room<UnknownState> {
       if (!userId) return;
       if (this.state.phase !== "playing") return;
       if (this.state.currentPlayerId !== userId) return;
+      // pending choice 중에는 move 거부 — 선택 완료되거나 타임아웃되어야 다음 move.
+      if (this.state.pendingChoice !== "none") return;
       const dir = this.parseDirection(raw);
       if (!dir) return;
       this.executeTurnMove(userId, dir);
+    });
+
+    this.onMessage("choose", (client, raw: unknown) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      if (this.state.phase !== "playing") return;
+      if (this.state.pendingChoicePlayerId !== userId) return;
+      this.handleChoose(userId, raw);
     });
   }
 
@@ -266,6 +296,8 @@ export class UnknownRoom extends Room<UnknownState> {
     this.state.currentPlayerId = userId;
     this.state.movesThisTurn = 0;
     this.turnPlayerId = userId;
+    this.pendingPhaseStep = 0;
+    this.clearChoice();
     const deadline = Date.now() + this.state.turnSeconds * 1000;
     this.state.turnDeadline = deadline;
 
@@ -332,8 +364,8 @@ export class UnknownRoom extends Room<UnknownState> {
         this.cubes.set(occupant, rolled);
         this.applyCubeToState(occupant, rolled);
         this.logMove(occupant, "push", dir, { from: { r: nr, c: nc }, to: { r: pr, c: pc } });
-        // 히든 룰 1 (흰색 추방) 은 밀려난 말에도 적용 (룰 3 예외)
-        this.checkExileIfEnabled(occupant);
+        // 히든 룰 1 (흰색 추방) 은 밀려난 말에도 적용 (룰 3 예외) — 밀려난 플레이어는 자동 결정.
+        this.checkExileAuto(occupant);
       }
     }
 
@@ -355,130 +387,131 @@ export class UnknownRoom extends Room<UnknownState> {
       return;
     }
 
-    // 흰색 추방 체크 (룰 1)
-    this.checkExileIfEnabled(userId);
-    if (p.finished) return; // 추방 중 종료되지는 않음, 안전 가드
-
-    // 룰 4/5 (색 변경) — 선택 UI는 P1 자동 결정
-    if (this.ruleEnabled(4)) {
-      const same = countColorIn3x3(
-        this.cells,
-        { r: p.r, c: p.c },
-        p.top as CubeColor,
-        "white",
-        (rr, cc) => this.topColorAt(rr, cc, userId),
-      );
-      if (same === 0) {
-        const candidates = uniqueColorsIn3x3(
-          this.cells,
-          { r: p.r, c: p.c },
-          "white",
-          (rr, cc) => this.topColorAt(rr, cc, userId),
-        ).filter((c) => c !== (p.top as CubeColor));
-        if (candidates.length > 0) {
-          const next = candidates[0];
-          // top 색만 변경 (큐브 전체 orientation 은 유지하지 않음 — 요구사항 기본: top만 바꿈)
-          const cur = this.cubes.get(userId)!;
-          const changed: Cube = { ...cur, top: next };
-          this.cubes.set(userId, changed);
-          this.applyCubeToState(userId, changed);
-          this.logMove(userId, "color_change", null, { to: next });
-          this.broadcast("color_changed", { userId, to: next });
-        }
-      }
-    }
-
-    // 룰 6/7 (다른 말 이동) — P1 자동 결정
-    if (this.ruleEnabled(6)) {
-      const curTop = (this.state.players.get(userId)?.top ?? "white") as CubeColor;
-      const sameCount = countColorIn3x3(
-        this.cells,
-        { r: p.r, c: p.c },
-        curTop,
-        "white",
-        (rr, cc) => this.topColorAt(rr, cc, userId),
-      );
-      if (sameCount >= 3) {
-        // 룰 7 (노란색 특별 이동): 색 무관
-        let targets: string[] = [];
-        if (curTop === "yellow" && this.ruleEnabled(7)) {
-          targets = this.playerOrderSeats.filter((u) => u !== userId && !this.state.players.get(u)?.finished);
-        } else {
-          targets = this.playerOrderSeats.filter((u) => {
-            if (u === userId) return false;
-            const pp = this.state.players.get(u);
-            if (!pp || pp.finished) return false;
-            return (pp.top as CubeColor) === curTop;
-          });
-        }
-        if (targets.length > 0) {
-          const tid = targets[0];
-          // 자동 결정: 대상 플레이어를 "골 방향" 으로 1칸 밀기 (가장 짧은 거리 축)
-          const tp = this.state.players.get(tid)!;
-          const dir = this.pickDirectionToward(tp, { r: this.state.goalR, c: this.state.goalC });
-          if (dir) {
-            const applied = this.applyPushLike(tid, dir);
-            if (applied) {
-              this.logMove(userId, "move_other", dir, { target: tid });
-              this.broadcast("moved_other", { byUserId: userId, targetUserId: tid, dir });
-            }
-          }
-        }
-      }
-    }
-
-    // 룰 8 (추가 이동): 일직선 3목
-    if (this.ruleEnabled(8)) {
-      const curTop = (this.state.players.get(userId)?.top ?? "white") as CubeColor;
-      const line = hasThreeInLine(
-        this.cells,
-        { r: p.r, c: p.c },
-        curTop,
-        "white",
-        (rr, cc) => this.topColorAt(rr, cc, userId),
-      );
-      if (line) {
-        this.broadcast("extra_move", { userId });
-        // 추가 이동: 턴 유지. 플레이어가 다음 move 를 보낼 수 있음.
-        // 턴 타이머 연장 (간단히 reset)
-        const deadline = Date.now() + this.state.turnSeconds * 1000;
-        this.state.turnDeadline = deadline;
-        this.schedulePhaseTimeout(deadline, () => {
-          if (this.state.phase !== "playing" || this.state.currentPlayerId !== userId) return;
-          this.endTurn();
-        });
-        return; // 턴 종료 안 함
-      }
-    }
-
-    // 모든 효과 처리 완료 → 턴 종료
-    this.endTurn();
+    // 효과 체인 시작 — 룰 1 (본인 추방) 부터.
+    this.pendingPhaseStep = 1;
+    this.continueTurnChain(userId);
   }
 
-  private checkExileIfEnabled(userId: string) {
-    if (!this.ruleEnabled(1)) return;
+  /**
+   * 턴 효과 체인. pendingPhaseStep 에 따라 순차 처리.
+   * 선택 UI 가 필요한 단계에서는 pendingChoice 를 세팅하고 리턴 — choose 수신 또는 타임아웃 후 다시 호출.
+   */
+  private continueTurnChain(userId: string) {
     const p = this.state.players.get(userId);
     if (!p || p.finished) return;
-    // 조건 A: top 색 흰색
-    const whiteByTop = (p.top as CubeColor) === "white";
-    // 조건 B: 도착 셀 흰색 (cells[r][c] === 'white')
-    const cell = this.cells[p.r][p.c];
-    const whiteByCell = cell === "white";
-    if (!whiteByTop && !whiteByCell) return;
+    if (this.state.phase !== "playing") return;
 
-    // 추방: 외곽 빈 셀 중 자동으로 "본인이 선택한다" — 자동 결정: 가장 먼 빈 셀
-    const perim = perimeterCells(this.state.boardSize).filter(
-      (pp) => !(pp.r === this.state.goalR && pp.c === this.state.goalC),
-    );
-    const free = perim.filter((pp) => !this.playerAt(pp.r, pp.c));
-    const dest = free.length > 0 ? this.farthestFrom(p.r, p.c, free) : perim[0];
+    const snap = this.toPlayerSnapshot(p);
+    const snapsMap = this.snapshotPlayers();
+    const snapsArr = Array.from(snapsMap.values());
+    const colorAtCb = (rr: number, cc: number) => this.topColorAt(rr, cc, userId);
+
+    // Step 1: 룰 1 — 본인 추방
+    if (this.pendingPhaseStep === 1) {
+      this.pendingPhaseStep = 2;
+      if (this.ruleEnabled(1) && pureShouldExile(snap, this.cells)) {
+        const free = exileCandidates(snap, snapsArr, this.state.boardSize, {
+          r: this.state.goalR,
+          c: this.state.goalC,
+        });
+        if (free.length >= 2) {
+          this.beginExileChoice(userId, free);
+          return;
+        }
+        if (free.length === 1) {
+          this.applyExile(userId, free[0]);
+        } else {
+          // 매우 드문 fallback — 외곽 전부 점유
+          const perim = perimeterCells(this.state.boardSize).filter(
+            (pp) => !(pp.r === this.state.goalR && pp.c === this.state.goalC),
+          );
+          if (perim.length > 0) this.applyExile(userId, perim[0]);
+        }
+      }
+    }
+
+    // Step 2: 룰 4/5 — 색 변경
+    if (this.pendingPhaseStep === 2) {
+      this.pendingPhaseStep = 3;
+      if (this.ruleEnabled(4) && this.ruleEnabled(5)) {
+        const candidates = colorChangeCandidates(snap, this.cells, colorAtCb);
+        if (candidates.length >= 2) {
+          this.beginColorChoice(userId, candidates);
+          return;
+        }
+        if (candidates.length === 1) {
+          this.applyColorChange(userId, candidates[0]);
+        }
+      }
+    }
+
+    // Step 3: 룰 6/7 — 다른 말 이동
+    if (this.pendingPhaseStep === 3) {
+      this.pendingPhaseStep = 4;
+      if (this.ruleEnabled(6)) {
+        const result = moveOtherTargets(
+          snap,
+          this.playerOrderSeats,
+          snapsMap,
+          this.cells,
+          colorAtCb,
+          { yellowSpecialEnabled: this.ruleEnabled(7) },
+        );
+        if (result.targets.length >= 2) {
+          this.beginMoveOtherChoice(userId, result.targets, result.kind as "move_other" | "move_other_yellow");
+          return;
+        }
+        if (result.targets.length === 1) {
+          this.applyMoveOther(userId, result.targets[0]);
+        }
+      }
+    }
+
+    // Step 4: 룰 8 — 추가 이동
+    if (this.pendingPhaseStep === 4) {
+      this.pendingPhaseStep = 5;
+      if (this.ruleEnabled(8)) {
+        const curTop = (p.top as CubeColor) ?? "white";
+        const line = hasThreeInLine(
+          this.cells,
+          { r: p.r, c: p.c },
+          curTop,
+          "white",
+          (rr, cc) => this.topColorAt(rr, cc, userId),
+        );
+        if (line) {
+          this.broadcast("extra_move", { userId });
+          const deadline = Date.now() + this.state.turnSeconds * 1000;
+          this.state.turnDeadline = deadline;
+          this.schedulePhaseTimeout(deadline, () => {
+            if (this.state.phase !== "playing" || this.state.currentPlayerId !== userId) return;
+            this.endTurn();
+          });
+          this.pendingPhaseStep = 0; // 추가 이동 대기 상태
+          return;
+        }
+      }
+    }
+
+    // Step 5: 턴 종료
+    if (this.pendingPhaseStep === 5) {
+      this.pendingPhaseStep = 0;
+      this.endTurn();
+    }
+  }
+
+  // ------------------------------------------------------------
+  // 룰 효과 적용 (applyExile / applyColorChange / applyMoveOther)
+  // ------------------------------------------------------------
+  private applyExile(userId: string, dest: { r: number; c: number }) {
+    const p = this.state.players.get(userId);
+    if (!p) return;
     p.r = dest.r;
     p.c = dest.c;
     p.exileCount += 1;
     this.logMove(userId, "exile", null, { to: dest, exileCount: p.exileCount });
     this.broadcast("exiled", { userId, to: dest });
 
-    // 추방 표식 3개 이상 + 아직 penalty 미적용 → 2명까지 페널티
     if (this.ruleEnabled(2) && p.exileCount >= this.state.exileThreshold && !p.penaltyApplied) {
       const alreadyPenalized = this.playerOrderSeats.filter(
         (u) => this.state.players.get(u)?.penaltyApplied,
@@ -489,6 +522,176 @@ export class UnknownRoom extends Room<UnknownState> {
         this.broadcast("penalty_applied", { userId });
       }
     }
+  }
+
+  private applyColorChange(userId: string, color: CubeColor) {
+    const cur = this.cubes.get(userId);
+    if (!cur) return;
+    const changed: Cube = { ...cur, top: color };
+    this.cubes.set(userId, changed);
+    this.applyCubeToState(userId, changed);
+    this.logMove(userId, "color_change", null, { to: color });
+    this.broadcast("color_changed", { userId, to: color });
+  }
+
+  private applyMoveOther(byUserId: string, targetId: string) {
+    const tp = this.state.players.get(targetId);
+    if (!tp || tp.finished) return;
+    const dir = pickDirectionToward(
+      { r: tp.r, c: tp.c },
+      { r: this.state.goalR, c: this.state.goalC },
+    );
+    if (!dir) return;
+    const applied = this.applyPushLike(targetId, dir);
+    if (applied) {
+      this.logMove(byUserId, "move_other", dir, { target: targetId });
+      this.broadcast("moved_other", { byUserId, targetUserId: targetId, dir });
+    }
+  }
+
+  /** push 당한 플레이어의 자동 추방 처리 (선택 UI 없음, 가장 먼 셀). */
+  private checkExileAuto(userId: string) {
+    if (!this.ruleEnabled(1)) return;
+    const p = this.state.players.get(userId);
+    if (!p) return;
+    const snap = this.toPlayerSnapshot(p);
+    if (!pureShouldExile(snap, this.cells)) return;
+    const free = exileCandidates(
+      snap,
+      Array.from(this.snapshotPlayers().values()),
+      this.state.boardSize,
+      { r: this.state.goalR, c: this.state.goalC },
+    );
+    let dest = defaultExileDestination({ r: p.r, c: p.c }, free);
+    if (!dest) {
+      const perim = perimeterCells(this.state.boardSize).filter(
+        (pp) => !(pp.r === this.state.goalR && pp.c === this.state.goalC),
+      );
+      if (perim.length > 0) dest = perim[0];
+    }
+    if (dest) this.applyExile(userId, dest);
+  }
+
+  // ------------------------------------------------------------
+  // 선택 UI (choose) — pending 세팅 + 타임아웃 자동 적용
+  // ------------------------------------------------------------
+  private beginExileChoice(userId: string, free: Array<{ r: number; c: number }>) {
+    this.state.pendingChoice = "exile_destination";
+    this.state.pendingChoicePlayerId = userId;
+    this.state.choiceColors.clear();
+    this.state.choiceTargets.clear();
+    this.state.choiceCells.clear();
+    const size = this.state.boardSize;
+    for (const cell of free) this.state.choiceCells.push(cell.r * size + cell.c);
+    const deadline = Date.now() + UnknownRoom.CHOICE_TIMEOUT_MS;
+    this.state.choiceDeadline = deadline;
+    this.broadcast("choice_begin", { kind: "exile_destination", playerId: userId, deadline });
+    this.schedulePhaseTimeout(deadline, () => {
+      if (
+        this.state.pendingChoice !== "exile_destination" ||
+        this.state.pendingChoicePlayerId !== userId
+      )
+        return;
+      const p = this.state.players.get(userId);
+      const dest = p
+        ? defaultExileDestination({ r: p.r, c: p.c }, free) ?? free[0]
+        : free[0];
+      this.resolveExileChoice(userId, dest);
+    });
+  }
+
+  private beginColorChoice(userId: string, candidates: CubeColor[]) {
+    this.state.pendingChoice = "color_change";
+    this.state.pendingChoicePlayerId = userId;
+    this.state.choiceColors.clear();
+    this.state.choiceTargets.clear();
+    this.state.choiceCells.clear();
+    for (const c of candidates) this.state.choiceColors.push(c);
+    const deadline = Date.now() + UnknownRoom.CHOICE_TIMEOUT_MS;
+    this.state.choiceDeadline = deadline;
+    this.broadcast("choice_begin", { kind: "color_change", playerId: userId, deadline });
+    this.schedulePhaseTimeout(deadline, () => {
+      if (
+        this.state.pendingChoice !== "color_change" ||
+        this.state.pendingChoicePlayerId !== userId
+      )
+        return;
+      this.resolveColorChoice(userId, candidates[0]);
+    });
+  }
+
+  private beginMoveOtherChoice(
+    userId: string,
+    targets: string[],
+    kind: "move_other" | "move_other_yellow",
+  ) {
+    this.state.pendingChoice = kind;
+    this.state.pendingChoicePlayerId = userId;
+    this.state.choiceColors.clear();
+    this.state.choiceTargets.clear();
+    this.state.choiceCells.clear();
+    for (const t of targets) this.state.choiceTargets.push(t);
+    const deadline = Date.now() + UnknownRoom.CHOICE_TIMEOUT_MS;
+    this.state.choiceDeadline = deadline;
+    this.broadcast("choice_begin", { kind, playerId: userId, deadline });
+    this.schedulePhaseTimeout(deadline, () => {
+      if (this.state.pendingChoice !== kind || this.state.pendingChoicePlayerId !== userId) return;
+      this.resolveMoveOtherChoice(userId, targets[0]);
+    });
+  }
+
+  private handleChoose(userId: string, raw: unknown) {
+    if (!raw || typeof raw !== "object") return;
+    const val = (raw as { value?: unknown }).value;
+    const kind = this.state.pendingChoice;
+
+    if (kind === "exile_destination") {
+      if (typeof val !== "number" || !Number.isFinite(val)) return;
+      if (!this.state.choiceCells.includes(val)) return;
+      const size = this.state.boardSize;
+      const dest = { r: Math.floor(val / size), c: val % size };
+      this.resolveExileChoice(userId, dest);
+      return;
+    }
+    if (kind === "color_change") {
+      if (typeof val !== "string") return;
+      if (!this.state.choiceColors.includes(val)) return;
+      this.resolveColorChoice(userId, val as CubeColor);
+      return;
+    }
+    if (kind === "move_other" || kind === "move_other_yellow") {
+      if (typeof val !== "string") return;
+      if (!this.state.choiceTargets.includes(val)) return;
+      this.resolveMoveOtherChoice(userId, val);
+      return;
+    }
+  }
+
+  private resolveExileChoice(userId: string, dest: { r: number; c: number }) {
+    this.clearChoice();
+    this.applyExile(userId, dest);
+    this.continueTurnChain(userId);
+  }
+
+  private resolveColorChoice(userId: string, color: CubeColor) {
+    this.clearChoice();
+    this.applyColorChange(userId, color);
+    this.continueTurnChain(userId);
+  }
+
+  private resolveMoveOtherChoice(userId: string, targetId: string) {
+    this.clearChoice();
+    this.applyMoveOther(userId, targetId);
+    this.continueTurnChain(userId);
+  }
+
+  private clearChoice() {
+    this.state.pendingChoice = "none";
+    this.state.pendingChoicePlayerId = "";
+    this.state.choiceColors.clear();
+    this.state.choiceTargets.clear();
+    this.state.choiceCells.clear();
+    this.state.choiceDeadline = 0;
   }
 
   private endTurn() {
@@ -728,36 +931,24 @@ export class UnknownRoom extends Room<UnknownState> {
     return null;
   }
 
-  private farthestFrom(
-    fromR: number,
-    fromC: number,
-    cells: Array<{ r: number; c: number }>,
-  ): { r: number; c: number } {
-    let best = cells[0];
-    let bestD = -1;
-    for (const c of cells) {
-      const d = Math.abs(c.r - fromR) + Math.abs(c.c - fromC);
-      if (d > bestD) {
-        bestD = d;
-        best = c;
-      }
-    }
-    return best;
+  private toPlayerSnapshot(p: UnknownPlayerState): PlayerSnapshot {
+    return {
+      userId: p.userId,
+      r: p.r,
+      c: p.c,
+      top: p.top as CubeColor,
+      finished: p.finished,
+      turnOrder: p.turnOrder,
+    };
   }
 
-  private pickDirectionToward(
-    from: { r: number; c: number },
-    to: { r: number; c: number },
-  ): Direction | null {
-    const dr = to.r - from.r;
-    const dc = to.c - from.c;
-    if (Math.abs(dr) >= Math.abs(dc)) {
-      if (dr > 0) return "down";
-      if (dr < 0) return "up";
+  private snapshotPlayers(): Map<string, PlayerSnapshot> {
+    const m = new Map<string, PlayerSnapshot>();
+    for (const uid of this.playerOrderSeats) {
+      const p = this.state.players.get(uid);
+      if (p) m.set(uid, this.toPlayerSnapshot(p));
     }
-    if (dc > 0) return "right";
-    if (dc < 0) return "left";
-    return null;
+    return m;
   }
 
   private applyPushLike(targetUserId: string, dir: Direction): boolean {
@@ -774,8 +965,8 @@ export class UnknownRoom extends Room<UnknownState> {
     const rolled = rollCube(cur, dir);
     this.cubes.set(targetUserId, rolled);
     this.applyCubeToState(targetUserId, rolled);
-    // 밀어낸 효과에 의한 이동은 "밀기 연쇄 제한" 적용 — 추가 효과 없음. 추방은 예외.
-    this.checkExileIfEnabled(targetUserId);
+    // 밀어낸 효과에 의한 이동은 "밀기 연쇄 제한" 적용 — 추가 효과 없음. 추방은 예외(자동 결정).
+    this.checkExileAuto(targetUserId);
     return true;
   }
 

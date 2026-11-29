@@ -34,6 +34,13 @@ type PlayerView = {
   rank: number;
 };
 
+type ChoiceKind =
+  | "none"
+  | "color_change"
+  | "move_other"
+  | "move_other_yellow"
+  | "exile_destination";
+
 type StateView = {
   phase: "waiting" | "setup" | "playing" | "ended" | string;
   boardSize: number;
@@ -54,6 +61,12 @@ type StateView = {
   endReason: string;
   players: PlayerView[];
   playerOrder: string[];
+  pendingChoice: ChoiceKind;
+  pendingChoicePlayerId: string;
+  choiceColors: string[];
+  choiceTargets: string[];
+  choiceCells: number[];
+  choiceDeadline: number;
 };
 
 type FinalResult = {
@@ -89,6 +102,12 @@ type ServerState = {
   endReason: string;
   players: { forEach(cb: (p: PlayerView, k: string) => void): void };
   playerOrder: { toArray(): string[] };
+  pendingChoice: string;
+  pendingChoicePlayerId: string;
+  choiceColors: { toArray(): string[] };
+  choiceTargets: { toArray(): string[] };
+  choiceCells: { toArray(): number[] };
+  choiceDeadline: number;
 };
 
 const HIDDEN_RULE_DESCRIPTIONS: Record<number, { title: string; body: string }> = {
@@ -141,6 +160,7 @@ function snapshot(s: ServerState): StateView {
   s.players.forEach((p: PlayerView) => {
     players.push({ ...p });
   });
+  const pendingChoice = (s.pendingChoice as ChoiceKind) ?? "none";
   return {
     phase: s.phase,
     boardSize: s.boardSize,
@@ -161,6 +181,12 @@ function snapshot(s: ServerState): StateView {
     endReason: s.endReason,
     players,
     playerOrder: s.playerOrder.toArray(),
+    pendingChoice,
+    pendingChoicePlayerId: s.pendingChoicePlayerId ?? "",
+    choiceColors: s.choiceColors?.toArray() ?? [],
+    choiceTargets: s.choiceTargets?.toArray() ?? [],
+    choiceCells: s.choiceCells?.toArray() ?? [],
+    choiceDeadline: s.choiceDeadline ?? 0,
   };
 }
 
@@ -255,12 +281,29 @@ export function UnknownClient({
   const isMyTurn = state?.currentPlayerId === currentUserId && state.phase === "playing";
   const remainingSec = Math.max(0, Math.ceil(((state?.turnDeadline ?? 0) - now) / 1000));
 
+  const pendingKind = (state?.pendingChoice ?? "none") as ChoiceKind;
+  const isMyChoice =
+    pendingKind !== "none" &&
+    state?.pendingChoicePlayerId === currentUserId &&
+    state.phase === "playing";
+  const choiceRemainingSec = isMyChoice
+    ? Math.max(0, Math.ceil(((state?.choiceDeadline ?? 0) - now) / 1000))
+    : 0;
+
   const onMove = (dir: Dir) => {
     if (!isMyTurn) return;
+    if (pendingKind !== "none") return;
     roomRef.current?.send("move", { direction: dir });
   };
 
+  const onChoose = (value: string | number) => {
+    if (!isMyChoice) return;
+    roomRef.current?.send("choose", { value });
+  };
+
   const size = state?.boardSize ?? 5;
+  const highlightCells =
+    isMyChoice && pendingKind === "exile_destination" ? state?.choiceCells ?? [] : [];
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-4 sm:px-6">
@@ -329,12 +372,26 @@ export function UnknownClient({
               </span>
             </div>
 
-            <UnknownBoard state={state} />
+            <UnknownBoard
+              state={state}
+              highlightCells={highlightCells}
+              onCellClick={isMyChoice && pendingKind === "exile_destination" ? onChoose : undefined}
+            />
+
+            {pendingKind !== "none" && (
+              <ChoicePrompt
+                state={state}
+                pendingKind={pendingKind}
+                isMyChoice={isMyChoice}
+                remainingSec={choiceRemainingSec}
+                onChoose={onChoose}
+              />
+            )}
 
             {/* 이동 버튼 */}
             <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-3">
               <h3 className="mb-2 text-xs uppercase tracking-widest text-zinc-400">이동</h3>
-              {isMyTurn ? (
+              {isMyTurn && pendingKind === "none" ? (
                 <div className="grid w-40 grid-cols-3 gap-1">
                   <div />
                   <MoveBtn label="↑" onClick={() => onMove("up")} />
@@ -347,7 +404,9 @@ export function UnknownClient({
                   <div />
                 </div>
               ) : (
-                <p className="text-xs text-zinc-400">다른 플레이어 턴</p>
+                <p className="text-xs text-zinc-400">
+                  {pendingKind !== "none" ? "선택 대기 중…" : "다른 플레이어 턴"}
+                </p>
               )}
             </div>
 
@@ -442,11 +501,20 @@ function MoveBtn({ label, onClick }: { label: string; onClick: () => void }) {
   );
 }
 
-function UnknownBoard({ state }: { state: StateView }) {
+function UnknownBoard({
+  state,
+  highlightCells,
+  onCellClick,
+}: {
+  state: StateView;
+  highlightCells?: number[];
+  onCellClick?: (flatIndex: number) => void;
+}) {
   const { boardSize: size, cells, goalR, goalC, players } = state;
   const cell = 44;
   const pad = 8;
   const width = pad * 2 + cell * size;
+  const highlightSet = new Set(highlightCells ?? []);
 
   const colorAt = (r: number, c: number): string => {
     return cells[r * size + c] ?? "white";
@@ -463,8 +531,14 @@ function UnknownBoard({ state }: { state: StateView }) {
           Array.from({ length: size }).map((__, c) => {
             const color = colorAt(r, c);
             const isGoal = r === goalR && c === goalC;
+            const flatIndex = r * size + c;
+            const highlighted = highlightSet.has(flatIndex);
             return (
-              <g key={`${r}-${c}`}>
+              <g
+                key={`${r}-${c}`}
+                onClick={highlighted && onCellClick ? () => onCellClick(flatIndex) : undefined}
+                style={highlighted && onCellClick ? { cursor: "pointer" } : undefined}
+              >
                 <rect
                   x={pad + c * cell}
                   y={pad + r * cell}
@@ -484,6 +558,21 @@ function UnknownBoard({ state }: { state: StateView }) {
                   >
                     ★
                   </text>
+                )}
+                {highlighted && (
+                  <rect
+                    x={pad + c * cell + 2}
+                    y={pad + r * cell + 2}
+                    width={cell - 4}
+                    height={cell - 4}
+                    fill="none"
+                    stroke="#f59e0b"
+                    strokeWidth={3}
+                    strokeDasharray="4 2"
+                    rx={3}
+                    className="animate-pulse"
+                    pointerEvents="none"
+                  />
                 )}
               </g>
             );
@@ -517,6 +606,113 @@ function UnknownBoard({ state }: { state: StateView }) {
             </g>
           ))}
       </svg>
+    </div>
+  );
+}
+
+function ChoicePrompt({
+  state,
+  pendingKind,
+  isMyChoice,
+  remainingSec,
+  onChoose,
+}: {
+  state: StateView;
+  pendingKind: ChoiceKind;
+  isMyChoice: boolean;
+  remainingSec: number;
+  onChoose: (value: string | number) => void;
+}) {
+  const chooser = state.players.find((p) => p.userId === state.pendingChoicePlayerId);
+  const chooserName = chooser?.nickname ?? "?";
+
+  const title =
+    pendingKind === "color_change"
+      ? "윗면 색상 변경"
+      : pendingKind === "move_other"
+        ? "다른 말 이동"
+        : pendingKind === "move_other_yellow"
+          ? "노란색 특별 이동 — 아무 말 선택"
+          : pendingKind === "exile_destination"
+            ? "추방 목적지 선택"
+            : "선택";
+
+  const subtitle = isMyChoice
+    ? `남은 시간 ${remainingSec}s · 선택하지 않으면 자동 적용`
+    : `${chooserName} 선택 중… (${remainingSec}s)`;
+
+  return (
+    <div
+      className={`rounded-xl border p-3 ${
+        isMyChoice
+          ? "border-amber-400/40 bg-amber-500/10"
+          : "border-white/10 bg-zinc-900/40"
+      }`}
+    >
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-amber-200">{title}</h3>
+        <span className="text-xs text-zinc-400">{subtitle}</span>
+      </div>
+
+      {pendingKind === "color_change" && isMyChoice && (
+        <div className="flex flex-wrap gap-2">
+          {state.choiceColors.map((color) => (
+            <button
+              key={color}
+              type="button"
+              onClick={() => onChoose(color)}
+              className="flex items-center gap-2 rounded-md border border-white/15 bg-black/30 px-3 py-2 text-xs text-zinc-100 transition hover:bg-black/50"
+            >
+              <span
+                className="inline-block h-4 w-4 rounded border border-black/30"
+                style={{ background: COLOR_HEX[color] ?? "#aaa" }}
+              />
+              {color}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {(pendingKind === "move_other" || pendingKind === "move_other_yellow") && isMyChoice && (
+        <div className="flex flex-wrap gap-2">
+          {state.choiceTargets.map((tid) => {
+            const t = state.players.find((p) => p.userId === tid);
+            return (
+              <button
+                key={tid}
+                type="button"
+                onClick={() => onChoose(tid)}
+                className="flex items-center gap-2 rounded-md border border-white/15 bg-black/30 px-3 py-2 text-xs text-zinc-100 transition hover:bg-black/50"
+              >
+                <span
+                  className="inline-block h-4 w-4 rounded border border-black/30"
+                  style={{ background: COLOR_HEX[t?.top ?? "white"] ?? "#aaa" }}
+                />
+                <span className="font-medium">{t?.nickname ?? tid.slice(0, 8)}</span>
+                <span className="text-zinc-500">
+                  ({t?.r},{t?.c})
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {pendingKind === "exile_destination" && isMyChoice && (
+        <p className="text-xs text-zinc-300">
+          보드에서 깜박이는 셀 중 하나를 클릭해 추방 목적지를 선택하세요.
+        </p>
+      )}
+
+      {!isMyChoice && (
+        <p className="text-xs text-zinc-400">
+          {pendingKind === "exile_destination"
+            ? "외곽 빈 셀 중 하나로 추방됩니다."
+            : pendingKind === "color_change"
+              ? "주변 색상 중 하나로 변경합니다."
+              : "다른 말 하나를 골 방향으로 1칸 이동시킵니다."}
+        </p>
+      )}
     </div>
   );
 }
