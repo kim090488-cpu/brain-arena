@@ -31,7 +31,8 @@ type QuickMatchable =
   | "blackwhite_v1"
   | "archery_v1"
   | "point_omok_v1"
-  | "unknown_v1";
+  | "unknown_v1"
+  | "tower_equation_v1";
 
 const GAME_LABEL: Record<string, { label: string; cls: string }> = {
   baffle_v1: { label: "배틀주식", cls: "bg-cyan-500/10 text-cyan-300 border-cyan-400/30" },
@@ -44,6 +45,7 @@ const GAME_LABEL: Record<string, { label: string; cls: string }> = {
   archery_v1: { label: "수식 양궁", cls: "bg-amber-500/10 text-amber-200 border-amber-400/30" },
   point_omok_v1: { label: "포인트 오목", cls: "bg-indigo-500/10 text-indigo-200 border-indigo-400/30" },
   unknown_v1: { label: "언노운", cls: "bg-teal-500/10 text-teal-200 border-teal-400/30" },
+  tower_equation_v1: { label: "수식 타워", cls: "bg-orange-500/10 text-orange-200 border-orange-400/30" },
 };
 
 const VALID_FILTERS: ReadonlySet<string> = new Set([
@@ -58,6 +60,7 @@ const VALID_FILTERS: ReadonlySet<string> = new Set([
   "archery_v1",
   "point_omok_v1",
   "unknown_v1",
+  "tower_equation_v1",
 ]);
 
 export default async function LobbyPage(props: { searchParams: SearchParams }) {

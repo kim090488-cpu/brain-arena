@@ -13,7 +13,8 @@ export type GameType =
   | "blackwhite_v1"
   | "archery_v1"
   | "point_omok_v1"
-  | "unknown_v1";
+  | "unknown_v1"
+  | "tower_equation_v1";
 
 export const ALL_GAME_TYPES: ReadonlyArray<GameType> = [
   "baffle_v1",
@@ -26,6 +27,7 @@ export const ALL_GAME_TYPES: ReadonlyArray<GameType> = [
   "archery_v1",
   "point_omok_v1",
   "unknown_v1",
+  "tower_equation_v1",
 ];
 
 export const GAME_LIMITS: Record<GameType, { min: number; max: number }> = {
@@ -39,6 +41,7 @@ export const GAME_LIMITS: Record<GameType, { min: number; max: number }> = {
   archery_v1: { min: 2, max: 2 },
   point_omok_v1: { min: 2, max: 6 },
   unknown_v1: { min: 4, max: 6 },
+  tower_equation_v1: { min: 2, max: 6 },
 };
 
 export function isGameType(x: unknown): x is GameType {

@@ -16,6 +16,7 @@ import { BlackWhiteRoom } from "./blackwhite/BlackWhiteRoom";
 import { ArcheryRoom } from "./archery/ArcheryRoom";
 import { PointOmokRoom } from "./omok/PointOmokRoom";
 import { UnknownRoom } from "./unknown/UnknownRoom";
+import { TowerRoom } from "./tower/TowerRoom";
 
 const PORT = Number(process.env.PORT ?? 2567);
 const CORS_ORIGIN_RAW = process.env.CORS_ORIGIN ?? "*";
@@ -56,6 +57,7 @@ gameServer.define("blackwhite", BlackWhiteRoom).filterBy(["gameId"]);
 gameServer.define("archery", ArcheryRoom).filterBy(["gameId"]);
 gameServer.define("omok", PointOmokRoom).filterBy(["gameId"]);
 gameServer.define("unknown", UnknownRoom).filterBy(["gameId"]);
+gameServer.define("tower", TowerRoom).filterBy(["gameId"]);
 
 gameServer.listen(PORT).then(() => {
   console.log(`[baffle-server] listening on :${PORT}`);

@@ -12,7 +12,8 @@ export type GameType =
   | "blackwhite_v1"
   | "archery_v1"
   | "point_omok_v1"
-  | "unknown_v1";
+  | "unknown_v1"
+  | "tower_equation_v1";
 
 export const ALL_GAME_TYPES: ReadonlyArray<GameType> = [
   "baffle_v1",
@@ -25,6 +26,7 @@ export const ALL_GAME_TYPES: ReadonlyArray<GameType> = [
   "archery_v1",
   "point_omok_v1",
   "unknown_v1",
+  "tower_equation_v1",
 ];
 
 export const GAME_LIMITS: Record<GameType, { min: number; max: number }> = {
@@ -40,6 +42,8 @@ export const GAME_LIMITS: Record<GameType, { min: number; max: number }> = {
   point_omok_v1: { min: 2, max: 6 },
   // 언노운: 4~6인 개인전. 보드 크기 자동(4=5x5, 5=6x6, 6=7x7).
   unknown_v1: { min: 4, max: 6 },
+  // 수식 타워: 2~6인 경쟁. 하노이 스타일 N타워, 블록 이동/뒤집기로 목표 수식 완성.
+  tower_equation_v1: { min: 2, max: 6 },
 };
 
 export const GAME_LABEL: Record<GameType, string> = {
@@ -53,6 +57,7 @@ export const GAME_LABEL: Record<GameType, string> = {
   archery_v1: "수식 양궁",
   point_omok_v1: "포인트 오목",
   unknown_v1: "언노운",
+  tower_equation_v1: "수식 타워",
 };
 
 export function isGameType(x: unknown): x is GameType {

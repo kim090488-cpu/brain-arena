@@ -14,7 +14,8 @@ type GameType =
   | "blackwhite_v1"
   | "archery_v1"
   | "point_omok_v1"
-  | "unknown_v1";
+  | "unknown_v1"
+  | "tower_equation_v1";
 
 type Config = {
   label: string;
@@ -105,6 +106,14 @@ const CONFIGS: Record<GameType, Config> = {
     maxPlayers: 6,
     defaultPlayers: 4,
     accent: "border-teal-400 text-teal-200 bg-teal-400/10",
+  },
+  tower_equation_v1: {
+    label: "수식 타워",
+    tagline: "숫자/연산 블록을 하노이 스타일로 이동·뒤집어 목표 수식을 완성하는 2~6인 선언 경쟁",
+    minPlayers: 2,
+    maxPlayers: 6,
+    defaultPlayers: 3,
+    accent: "border-orange-400 text-orange-200 bg-orange-400/10",
   },
 };
 

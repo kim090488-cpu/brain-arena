@@ -11,6 +11,7 @@ import BlackWhiteClientLoader from "./blackwhite/BlackWhiteClientLoader";
 import ArcheryClientLoader from "./archery/ArcheryClientLoader";
 import OmokClientLoader from "./omok/OmokClientLoader";
 import UnknownClientLoader from "./unknown/UnknownClientLoader";
+import TowerClientLoader from "./tower/TowerClientLoader";
 
 export const instant = false;
 
@@ -87,6 +88,9 @@ export default async function GamePage(props: { params: Params }) {
   }
   if (game.game_type === "unknown_v1") {
     return <UnknownClientLoader {...commonProps} />;
+  }
+  if (game.game_type === "tower_equation_v1") {
+    return <TowerClientLoader {...commonProps} />;
   }
   // 기본(baffle_v1 포함): 기존 로더
   return <GameClientLoader {...commonProps} />;

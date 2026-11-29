@@ -11,7 +11,8 @@ export type RankingFilter =
   | "blackwhite_v1"
   | "archery_v1"
   | "point_omok_v1"
-  | "unknown_v1";
+  | "unknown_v1"
+  | "tower_equation_v1";
 
 const TABS: Array<{ key: RankingFilter; label: string }> = [
   { key: "all", label: "종합" },
@@ -25,6 +26,7 @@ const TABS: Array<{ key: RankingFilter; label: string }> = [
   { key: "archery_v1", label: "수식 양궁" },
   { key: "point_omok_v1", label: "포인트 오목" },
   { key: "unknown_v1", label: "언노운" },
+  { key: "tower_equation_v1", label: "수식 타워" },
 ];
 
 export function RankingTabs({ current }: { current: RankingFilter }) {

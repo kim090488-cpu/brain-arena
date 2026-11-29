@@ -15,7 +15,8 @@ type GameType =
   | "blackwhite_v1"
   | "archery_v1"
   | "point_omok_v1"
-  | "unknown_v1";
+  | "unknown_v1"
+  | "tower_equation_v1";
 
 const GAME_LIMITS: Record<GameType, { min: number; max: number }> = {
   baffle_v1: { min: 2, max: 10 },
@@ -28,6 +29,7 @@ const GAME_LIMITS: Record<GameType, { min: number; max: number }> = {
   archery_v1: { min: 2, max: 2 },
   point_omok_v1: { min: 2, max: 6 },
   unknown_v1: { min: 4, max: 6 },
+  tower_equation_v1: { min: 2, max: 6 },
 };
 
 function parseGameType(raw: unknown): GameType {
@@ -40,6 +42,7 @@ function parseGameType(raw: unknown): GameType {
   if (raw === "archery_v1") return "archery_v1";
   if (raw === "point_omok_v1") return "point_omok_v1";
   if (raw === "unknown_v1") return "unknown_v1";
+  if (raw === "tower_equation_v1") return "tower_equation_v1";
   return "baffle_v1";
 }
 
@@ -505,6 +508,7 @@ const QUICK_MATCH_GAME_NAME: Record<GameType, string> = {
   archery_v1: "수식 양궁 빠른 매칭",
   point_omok_v1: "포인트 오목 빠른 매칭",
   unknown_v1: "언노운 빠른 매칭",
+  tower_equation_v1: "수식 타워 빠른 매칭",
 };
 
 export async function joinQuickMatch(
@@ -528,6 +532,7 @@ export async function joinQuickMatch(
     "archery_v1",
     "point_omok_v1",
     "unknown_v1",
+    "tower_equation_v1",
   ] as const).includes(gameType as GameType)
     ? (gameType as GameType)
     : null;

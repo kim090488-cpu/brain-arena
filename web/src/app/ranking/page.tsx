@@ -40,6 +40,7 @@ const VALID: ReadonlySet<string> = new Set([
   "archery_v1",
   "point_omok_v1",
   "unknown_v1",
+  "tower_equation_v1",
 ]);
 
 const GAME_LABEL: Record<string, string> = {
@@ -53,6 +54,7 @@ const GAME_LABEL: Record<string, string> = {
   archery_v1: "수식 양궁",
   point_omok_v1: "포인트 오목",
   unknown_v1: "언노운",
+  tower_equation_v1: "수식 타워",
 };
 
 export default async function RankingPage(props: {

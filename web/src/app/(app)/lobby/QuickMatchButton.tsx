@@ -18,7 +18,8 @@ type Props = {
     | "blackwhite_v1"
     | "archery_v1"
     | "point_omok_v1"
-    | "unknown_v1";
+    | "unknown_v1"
+    | "tower_equation_v1";
   label: string;
 };
 

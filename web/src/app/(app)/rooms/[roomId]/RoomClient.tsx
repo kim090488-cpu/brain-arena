@@ -167,6 +167,7 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
     archery_v1: { label: "수식 양궁", cls: "bg-amber-500/10 text-amber-200 border-amber-400/30" },
     point_omok_v1: { label: "포인트 오목", cls: "bg-indigo-500/10 text-indigo-200 border-indigo-400/30" },
     unknown_v1: { label: "언노운", cls: "bg-teal-500/10 text-teal-200 border-teal-400/30" },
+    tower_equation_v1: { label: "수식 타워", cls: "bg-orange-500/10 text-orange-200 border-orange-400/30" },
   };
   const game = gameMeta[room.game_type] ?? {
     label: room.game_type,
