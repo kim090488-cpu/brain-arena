@@ -3,7 +3,7 @@
 import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
-import { leaveRoom, startGame, toggleReady } from "../actions";
+import { addBotToRoom, leaveRoom, startGame, toggleReady } from "../actions";
 import type { RoomInfo, RoomPlayerRow } from "./page";
 
 type Props = {
@@ -138,6 +138,13 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
   const handleStart = () => {
     startTransition(async () => {
       await startGame(room.id);
+    });
+  };
+
+  const handleAddBot = () => {
+    startTransition(async () => {
+      const r = await addBotToRoom(room.id);
+      if (!r.ok) setError(r.error);
     });
   };
 
@@ -291,6 +298,18 @@ export function RoomClient({ room, initialPlayers, currentUserId, initialError }
               }`}
             >
               {me?.is_ready ? "준비 취소" : "준비 완료"}
+            </button>
+          )}
+          {isHost && players.length < room.max_players && (
+            <button
+              type="button"
+              onClick={handleAddBot}
+              disabled={pending}
+              className="inline-flex items-center gap-1.5 rounded-md border border-purple-400/40 bg-purple-500/10 px-4 py-2 text-sm font-medium text-purple-200 transition hover:bg-purple-500/20 disabled:opacity-50"
+              title="AI 봇을 빈 자리에 추가"
+            >
+              <span>🤖</span>
+              AI 추가
             </button>
           )}
           {isHost && (

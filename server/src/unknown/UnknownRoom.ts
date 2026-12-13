@@ -3,6 +3,8 @@ import { UnknownPlayerState, UnknownState } from "./schema/UnknownState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, isPracticeSession, pointsForRank } from "../lib/tournament/scoring";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import {
   initialCube,
   rollCube,
@@ -201,6 +203,34 @@ export class UnknownRoom extends Room<UnknownState> {
     });
 
     this.setupMessages();
+
+    // 봇 자동 참가
+    await this.autoJoinBots();
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들 connected=true.
+   * 봇만으로 구성될 리는 없음(4~6인), 사람 중 마지막 접속 시 startGame.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrderSeats.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const p = this.state.players.get(botId);
+      if (!p) continue;
+      const profile = profiles.find((pr) => pr.id === botId);
+      if (profile?.username) p.nickname = profile.username;
+      if (profile?.avatar_url) p.avatarUrl = profile.avatar_url;
+      p.connected = true;
+      console.log(
+        `[unknown:${this.roomId}] bot joined ${p.nickname}(${botId.slice(0, 8)})`,
+      );
+    }
+    if (!this.started && this.allSeatsConnected()) {
+      this.started = true;
+      this.startGame();
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -280,6 +310,20 @@ export class UnknownRoom extends Room<UnknownState> {
       if (this.state.pendingChoicePlayerId !== userId) return;
       this.handleChoose(userId, raw);
     });
+
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(
+        `[unknown:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`,
+      );
+      // 다인 전: 그냥 leave, 게임은 계속.
+      client.leave();
+    });
   }
 
   // ------------------------------------------------------------
@@ -310,6 +354,7 @@ export class UnknownRoom extends Room<UnknownState> {
     });
 
     this.broadcast("turn_started", { userId, round: this.state.currentRound, deadline });
+    this.scheduleBotTurnIfBot(userId);
   }
 
   private executeTurnMove(userId: string, dir: Direction) {
@@ -598,6 +643,17 @@ export class UnknownRoom extends Room<UnknownState> {
         : free[0];
       this.resolveExileChoice(userId, dest);
     });
+    // 봇이면 생각 시간 후 첫 후보 선택
+    if (isBotUserId(userId) && free.length > 0) {
+      this.clock.setTimeout(() => {
+        if (
+          this.state.pendingChoice !== "exile_destination" ||
+          this.state.pendingChoicePlayerId !== userId
+        )
+          return;
+        this.resolveExileChoice(userId, free[0]);
+      }, botThinkDelay());
+    }
   }
 
   private beginColorChoice(userId: string, candidates: CubeColor[]) {
@@ -618,6 +674,16 @@ export class UnknownRoom extends Room<UnknownState> {
         return;
       this.resolveColorChoice(userId, candidates[0]);
     });
+    if (isBotUserId(userId) && candidates.length > 0) {
+      this.clock.setTimeout(() => {
+        if (
+          this.state.pendingChoice !== "color_change" ||
+          this.state.pendingChoicePlayerId !== userId
+        )
+          return;
+        this.resolveColorChoice(userId, candidates[0]);
+      }, botThinkDelay());
+    }
   }
 
   private beginMoveOtherChoice(
@@ -638,6 +704,16 @@ export class UnknownRoom extends Room<UnknownState> {
       if (this.state.pendingChoice !== kind || this.state.pendingChoicePlayerId !== userId) return;
       this.resolveMoveOtherChoice(userId, targets[0]);
     });
+    if (isBotUserId(userId) && targets.length > 0) {
+      this.clock.setTimeout(() => {
+        if (
+          this.state.pendingChoice !== kind ||
+          this.state.pendingChoicePlayerId !== userId
+        )
+          return;
+        this.resolveMoveOtherChoice(userId, targets[0]);
+      }, botThinkDelay());
+    }
   }
 
   private handleChoose(userId: string, raw: unknown) {
@@ -816,14 +892,17 @@ export class UnknownRoom extends Room<UnknownState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const n = this.playerOrderSeats.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
-    const baseByRank = (r: number) => (r === 1 ? 100 : r === 2 ? 70 : r === 3 ? 50 : 30);
+
+    // 연습 세션(봇 포함) 여부 — 모든 포인트 0 + profiles 업데이트 skip.
+    const isPractice = isPracticeSession(this.playerOrderSeats);
 
     const resultRows = rows.map((r) => {
       const rank = rankByUser.get(r.userId) ?? n;
-      const raw = Math.round(baseByRank(rank) * scale);
+      const player = this.state.players.get(r.userId);
+      const forfeited = player?.forfeited === true;
+      const raw = pointsForRank(rank, n);
       const penalty = r.penaltyApplied ? this.rules.penalty_points : 0;
-      const pts = Math.max(0, raw - penalty);
+      const pts = isPractice ? 0 : forfeited ? FORFEIT_PENALTY_POINTS : raw - penalty;
       return {
         session_id: this.state.sessionId,
         user_id: r.userId,
@@ -835,6 +914,7 @@ export class UnknownRoom extends Room<UnknownState> {
           penaltyApplied: r.penaltyApplied,
           penaltyPointsSubtracted: penalty,
           dist: r.dist,
+          forfeited,
         },
       };
     });
@@ -878,23 +958,25 @@ export class UnknownRoom extends Room<UnknownState> {
         .eq("id", this.state.roomId);
       if (error) console.error(`[unknown:${this.roomId}] rooms:`, error.message);
     }
-    for (const r of resultRows) {
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const isWinner = r.user_id === this.state.winnerId && !!this.state.winnerId;
-      await sb
-        .from("profiles")
-        .update({
-          total_points: (prof.total_points as number) + r.points_awarded,
-          wins: (prof.wins as number) + (isWinner ? 1 : 0),
-          losses: (prof.losses as number) + (!isWinner && !!this.state.winnerId ? 1 : 0),
-          games_played: (prof.games_played as number) + 1,
-        })
-        .eq("id", r.user_id);
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const isWinner = r.user_id === this.state.winnerId && !!this.state.winnerId;
+        await sb
+          .from("profiles")
+          .update({
+            total_points: (prof.total_points as number) + r.points_awarded,
+            wins: (prof.wins as number) + (isWinner ? 1 : 0),
+            losses: (prof.losses as number) + (!isWinner && !!this.state.winnerId ? 1 : 0),
+            games_played: (prof.games_played as number) + 1,
+          })
+          .eq("id", r.user_id);
+      }
     }
 
     return resultRows.map((r) => ({ userId: r.user_id, pointsAwarded: r.points_awarded }));
@@ -972,6 +1054,77 @@ export class UnknownRoom extends Room<UnknownState> {
 
   private ruleEnabled(ruleNumber: number): boolean {
     return this.state.enabledRules.includes(ruleNumber);
+  }
+
+  // ------------------------------------------------------------
+  // 봇 AI
+  // ------------------------------------------------------------
+
+  /** 턴이 봇이고 pending choice 없으면 잠깐 뒤 move 실행. */
+  private scheduleBotTurnIfBot(userId: string) {
+    if (!isBotUserId(userId)) return;
+    this.clock.setTimeout(() => this.botAct(userId), botThinkDelay());
+  }
+
+  private botAct(userId: string) {
+    if (this.state.phase !== "playing") return;
+    if (this.state.currentPlayerId !== userId) return;
+    if (this.state.pendingChoice !== "none") return;
+    const p = this.state.players.get(userId);
+    if (!p || p.finished) return;
+    const dir = this.botPickDirection(p.r, p.c);
+    if (!dir) {
+      // 유효한 방향 없음 → 그냥 패스 (턴 타임아웃 대기)
+      return;
+    }
+    this.executeTurnMove(userId, dir);
+    // 추가 이동 대기 상태인 경우(룰 8) 재귀로 한번 더 시도
+    if (
+      this.state.phase === "playing" &&
+      this.state.currentPlayerId === userId &&
+      this.state.pendingChoice === "none" &&
+      this.state.movesThisTurn < this.state.maxMovesPerTurn
+    ) {
+      this.clock.setTimeout(() => this.botAct(userId), botThinkDelay(500, 1000));
+    }
+  }
+
+  /** 체비셰프 거리를 줄이는 방향 선호. 막혀있으면 다른 방향 fallback. */
+  private botPickDirection(r: number, c: number): Direction | null {
+    const goalR = this.state.goalR;
+    const goalC = this.state.goalC;
+    const size = this.state.boardSize;
+    const all: Direction[] = ["up", "down", "left", "right"];
+    // 거리 감소 방향 우선순위로 정렬
+    const scored = all.map((d) => {
+      const { dr, dc } = stepOf(d);
+      const nr = r + dr;
+      const nc = c + dc;
+      let score = -1;
+      if (nr >= 0 && nr < size && nc >= 0 && nc < size) {
+        const curDist = Math.max(Math.abs(r - goalR), Math.abs(c - goalC));
+        const newDist = Math.max(Math.abs(nr - goalR), Math.abs(nc - goalC));
+        score = curDist - newDist;
+        // 점유자 있으면 밀기 가능성 체크 — 약간 감점
+        const occupant = this.playerAt(nr, nc);
+        if (occupant) {
+          const pr = nr + dr;
+          const pc = nc + dc;
+          if (pr < 0 || pr >= size || pc < 0 || pc >= size) score -= 10;
+          else if (this.playerAt(pr, pc)) score -= 10;
+          else score -= 1;
+        }
+      } else {
+        score = -10;
+      }
+      return { d, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    // 최고 점수가 음수 -10 이하면 "이동 가능한 방향 없음"
+    if (scored[0].score <= -10) return null;
+    // 상위 몇 개 중 랜덤 선택 (지나친 결정론 방지)
+    const tops = scored.filter((s) => s.score === scored[0].score);
+    return tops[Math.floor(Math.random() * tops.length)].d;
   }
 
   private clearPhaseTimer() {

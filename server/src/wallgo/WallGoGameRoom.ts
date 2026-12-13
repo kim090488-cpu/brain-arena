@@ -7,7 +7,9 @@ import {
 } from "./schema/WallGoState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, pointsForRank, isPracticeSession } from "../lib/tournament/scoring";
 import {
   MOVE_SPEC,
   cellKey,
@@ -143,9 +145,88 @@ export class WallGoGameRoom extends Room<WallGoState> {
     this.onMessage("wall", (client, payload) => this.handleWall(client, payload));
     this.onMessage("skip", (client, payload) => this.handleSkip(client, payload));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(`[wallgo:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`);
+      client.leave();
+    });
+
+    // 봇 자동 참가 (player_order 중 is_bot 유저)
+    await this.autoJoinBots();
+
     console.log(
       `[wallgo:${this.roomId}] created session=${session.id} players=${this.playerOrder.length}`,
     );
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들을 state.players 에 등록.
+   * 봇은 Colyseus client 없이 서버 자체적으로 "접속 완료" 상태로 둠.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const p = new WallGoPlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.sessionIndex = idx;
+      p.connected = true;
+      this.state.players.set(botId, p);
+      console.log(
+        `[wallgo:${this.roomId}] bot joined ${p.nickname} seat=${idx}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startSetup();
+    }
+  }
+
+  /** 현재 턴 유저가 봇이면 사고 시간 후 자동 액션 수행. */
+  private scheduleBotIfTurn() {
+    if (this.state.phase !== "setup" && this.state.phase !== "playing") return;
+    const uid = this.playerOrder[this.state.currentPlayerIndex];
+    if (!uid || !isBotUserId(uid)) return;
+    const snapshotPhase = this.state.phase;
+    const snapshotSetupIdx = this.state.setupIndex;
+    const snapshotTurnIdx = this.state.turnIndex;
+    const snapshotPlayer = this.state.currentPlayerIndex;
+    this.clock.setTimeout(() => {
+      // 상태가 바뀌었다면 무시.
+      if (this.state.phase !== snapshotPhase) return;
+      if (this.state.currentPlayerIndex !== snapshotPlayer) return;
+      if (snapshotPhase === "setup" && this.state.setupIndex !== snapshotSetupIdx) return;
+      if (snapshotPhase === "playing" && this.state.turnIndex !== snapshotTurnIdx) return;
+      this.performBotTurn();
+    }, botThinkDelay());
+  }
+
+  /** 봇 턴 액션: 셋업이면 랜덤 배치 + advance, 플레이면 랜덤 이동 + 랜덤 벽 + advance. */
+  private performBotTurn() {
+    if (this.state.phase === "setup") {
+      this.autoPlaceRandom();
+      this.scheduleBotIfTurn();
+      return;
+    }
+    if (this.state.phase !== "playing") return;
+
+    if (!this.state.movedThisTurn) {
+      const did = this.autoMoveRandom();
+      if (!did) this.state.movedThisTurn = true;
+    }
+    this.autoWallRandom();
+    this.advancePlayTurn();
+    this.scheduleBotIfTurn();
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -249,6 +330,7 @@ export class WallGoGameRoom extends Room<WallGoState> {
     this.armTurnTimer();
     this.broadcastTurn("setup_started");
     console.log(`[wallgo:${this.roomId}] setup started`);
+    this.scheduleBotIfTurn();
   }
 
   /**
@@ -273,6 +355,7 @@ export class WallGoGameRoom extends Room<WallGoState> {
     this.armTurnTimer();
     this.broadcastTurn("play_started");
     console.log(`[wallgo:${this.roomId}] play started`);
+    this.scheduleBotIfTurn();
   }
 
   /** 턴/셋업 이후 호출. 종료 체크 후 다음 액션으로 진행하거나 endGame. */
@@ -293,6 +376,7 @@ export class WallGoGameRoom extends Room<WallGoState> {
     this.state.turnIndex += 1;
     this.armTurnTimer();
     this.broadcastTurn("turn_started");
+    this.scheduleBotIfTurn();
   }
 
   private advanceSetup() {
@@ -305,6 +389,7 @@ export class WallGoGameRoom extends Room<WallGoState> {
     this.state.currentPlayerIndex = this.setupPlayerIndex(this.state.setupIndex);
     this.armTurnTimer();
     this.broadcastTurn("setup_turn");
+    this.scheduleBotIfTurn();
   }
 
   private armTurnTimer() {
@@ -713,12 +798,15 @@ export class WallGoGameRoom extends Room<WallGoState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const n = this.playerOrder.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     const resultRows = rankings.map((r) => {
-      const baseByRank =
-        r.rank === 1 ? 100 : r.rank === 2 ? 70 : r.rank === 3 ? 50 : 30;
-      const points = Math.round(baseByRank * scale);
+      const player = this.state.players.get(r.userId);
+      const points = isPractice
+        ? 0
+        : player?.forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : pointsForRank(r.rank, n);
       return {
         session_id: this.state.sessionId,
         user_id: r.userId,
@@ -779,24 +867,26 @@ export class WallGoGameRoom extends Room<WallGoState> {
     }
 
     // 5) profiles
-    for (const r of resultRows) {
-      const isWinner = r.rank === 1;
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points_awarded,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (isWinner ? 0 : 1),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.user_id);
-      if (error) console.error(`[wallgo:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const isWinner = r.rank === 1;
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points_awarded,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (isWinner ? 0 : 1),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.user_id);
+        if (error) console.error(`[wallgo:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+      }
     }
 
     console.log(

@@ -8,6 +8,8 @@ import {
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, isPracticeSession, pointsForRank } from "../lib/tournament/scoring";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import {
   applyFlip,
   applyMove,
@@ -155,6 +157,34 @@ export class TowerRoom extends Room<TowerState> {
     });
 
     this.setupMessages();
+
+    // 봇 자동 참가
+    await this.autoJoinBots();
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들 connected=true 로 전환.
+   * 전원 접속 완료되면 startRound.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrderSeats.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const p = this.state.players.get(botId);
+      if (!p) continue;
+      const profile = profiles.find((pr) => pr.id === botId);
+      if (profile?.username) p.nickname = profile.username;
+      if (profile?.avatar_url) p.avatarUrl = profile.avatar_url;
+      p.connected = true;
+      console.log(
+        `[tower:${this.roomId}] bot joined ${p.nickname}(${botId.slice(0, 8)})`,
+      );
+    }
+    if (!this.started && this.allSeatsConnected()) {
+      this.started = true;
+      this.startRound();
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -165,14 +195,21 @@ export class TowerRoom extends Room<TowerState> {
     const userId = auth.userId;
     client.userData = { userId };
     if (!this.playerOrderSeats.includes(userId)) {
+      console.log(`[tower:${this.roomId}] reject non-participant user=${userId.slice(0, 8)}`);
       client.leave(1000, "not a participant");
       return;
     }
     const p = this.state.players.get(userId);
     if (p) p.connected = true;
 
+    const connected = this.playerOrderSeats.filter((uid) => this.state.players.get(uid)?.connected).length;
+    console.log(
+      `[tower:${this.roomId}] onJoin user=${userId.slice(0, 8)} connected=${connected}/${this.playerOrderSeats.length} started=${this.started}`,
+    );
+
     if (!this.started && this.allSeatsConnected()) {
       this.started = true;
+      console.log(`[tower:${this.roomId}] all seats connected → startRound`);
       this.startRound();
     }
   }
@@ -202,6 +239,10 @@ export class TowerRoom extends Room<TowerState> {
   async onDispose() {
     this.clearPhaseTimer();
     if (!this.finalized && this.state.sessionId) {
+      // 게임이 실제로 시작되지 않았다면 session 은 그대로 두어 재입장이 가능하도록 함.
+      // (이렇게 안 하면 방장이 창을 한번 닫거나 Fast Refresh 가 발생하면 session 이 ended 처리돼
+      //  "session already ended" 로 재입장 불가능해짐.)
+      if (!this.started) return;
       const sb = getServiceClient();
       const now = new Date().toISOString();
       await sb
@@ -226,12 +267,27 @@ export class TowerRoom extends Room<TowerState> {
     this.onMessage("move", (client, raw: unknown) => this.handleMove(client, raw));
     this.onMessage("flip", (client, raw: unknown) => this.handleFlip(client, raw));
     this.onMessage("submit", (client, raw: unknown) => this.handleSubmit(client, raw));
+
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(
+        `[tower:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`,
+      );
+      // 다인 전: 그냥 leave, 게임은 계속.
+      client.leave();
+    });
   }
 
   // --------------------------------------------------------------
   // 라운드 흐름
   // --------------------------------------------------------------
   private async startRound() {
+    console.log(`[tower:${this.roomId}] startRound → round=${this.state.round + 1}`);
     this.state.round += 1;
     // 플레이어 상태 초기화
     for (const uid of this.playerOrderSeats) {
@@ -266,6 +322,7 @@ export class TowerRoom extends Room<TowerState> {
       return;
     }
     const { puzzle, solve } = puzzleWithSolve;
+    console.log(`[tower:${this.roomId}] puzzle ready — target=${puzzle!.target} optimal=${solve}`);
 
     this.currentBlocks = puzzle!.blocks;
     this.currentBoard = makeBoard(puzzle!.blocks, puzzle!.initialPlacement);
@@ -313,6 +370,7 @@ export class TowerRoom extends Room<TowerState> {
     this.state.phaseDeadline = deadline;
     this.broadcast("bidding_started", { deadline });
     this.schedulePhaseTimeout(deadline, () => this.endBidding());
+    this.scheduleBotBids();
   }
 
   private endBidding() {
@@ -339,6 +397,10 @@ export class TowerRoom extends Room<TowerState> {
       deadline,
     });
     this.schedulePhaseTimeout(deadline, () => this.resolveChallenge(false, null, "timeout"));
+    // 도전자가 봇이면 챌린지 자동 수행
+    if (isBotUserId(this.state.challengerId)) {
+      this.clock.setTimeout(() => this.botChallengeStep(this.state.challengerId), botThinkDelay());
+    }
   }
 
   private resolveChallenge(success: boolean, towerIndex: number | null, reason: string) {
@@ -618,8 +680,9 @@ export class TowerRoom extends Room<TowerState> {
       const sb = getServiceClient();
       const now = new Date().toISOString();
       const n = this.playerOrderSeats.length;
-      const scale = 1 + 0.1 * Math.max(0, n - 2);
-      const baseByRank = (r: number) => (r === 1 ? 100 : r === 2 ? 70 : r === 3 ? 50 : 30);
+
+      // 연습 세션(봇 포함) 여부 — 모든 포인트 0 + profiles 업데이트 skip.
+      const isPractice = isPracticeSession(this.playerOrderSeats);
 
       const rows = this.playerOrderSeats.map((uid) => {
         const p = this.state.players.get(uid);
@@ -629,14 +692,23 @@ export class TowerRoom extends Room<TowerState> {
         if (a.score !== b.score) return b.score - a.score;
         return a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0;
       });
-      const resultRows = rows.map((r, i) => ({
-        session_id: this.state.sessionId,
-        user_id: r.userId,
-        rank: i + 1,
-        points_awarded: Math.round(baseByRank(i + 1) * scale),
-        final_score: r.score,
-        payload: { score: r.score },
-      }));
+      const resultRows = rows.map((r, i) => {
+        const player = this.state.players.get(r.userId);
+        const forfeited = player?.forfeited === true;
+        const pts = isPractice
+          ? 0
+          : forfeited
+            ? FORFEIT_PENALTY_POINTS
+            : pointsForRank(i + 1, n);
+        return {
+          session_id: this.state.sessionId,
+          user_id: r.userId,
+          rank: i + 1,
+          points_awarded: pts,
+          final_score: r.score,
+          payload: { score: r.score, forfeited },
+        };
+      });
 
       await sb
         .from("game_sessions")
@@ -655,23 +727,25 @@ export class TowerRoom extends Room<TowerState> {
         .from("rooms")
         .update({ status: "finished", finished_at: now })
         .eq("id", this.state.roomId);
-      for (const r of resultRows) {
-        const { data: prof } = await sb
-          .from("profiles")
-          .select("total_points, wins, losses, games_played")
-          .eq("id", r.user_id)
-          .maybeSingle();
-        if (!prof) continue;
-        const isWinner = r.user_id === this.state.winnerId && !!this.state.winnerId;
-        await sb
-          .from("profiles")
-          .update({
-            total_points: (prof.total_points as number) + r.points_awarded,
-            wins: (prof.wins as number) + (isWinner ? 1 : 0),
-            losses: (prof.losses as number) + (!isWinner && !!this.state.winnerId ? 1 : 0),
-            games_played: (prof.games_played as number) + 1,
-          })
-          .eq("id", r.user_id);
+      if (!isPractice) {
+        for (const r of resultRows) {
+          const { data: prof } = await sb
+            .from("profiles")
+            .select("total_points, wins, losses, games_played")
+            .eq("id", r.user_id)
+            .maybeSingle();
+          if (!prof) continue;
+          const isWinner = r.user_id === this.state.winnerId && !!this.state.winnerId;
+          await sb
+            .from("profiles")
+            .update({
+              total_points: (prof.total_points as number) + r.points_awarded,
+              wins: (prof.wins as number) + (isWinner ? 1 : 0),
+              losses: (prof.losses as number) + (!isWinner && !!this.state.winnerId ? 1 : 0),
+              games_played: (prof.games_played as number) + 1,
+            })
+            .eq("id", r.user_id);
+        }
       }
     } catch (e) {
       console.error(`[tower:${this.roomId}] persistEnd:`, e);
@@ -706,6 +780,192 @@ export class TowerRoom extends Room<TowerState> {
     this.phaseTimer = this.clock.setTimeout(fn, delay);
   }
 
+  // --------------------------------------------------------------
+  // 봇 AI
+  // --------------------------------------------------------------
+
+  /** bidding phase: 각 봇이 생각 시간 후 bid 또는 pass. */
+  private scheduleBotBids() {
+    for (const uid of this.playerOrderSeats) {
+      if (!isBotUserId(uid)) continue;
+      const p = this.state.players.get(uid);
+      if (!p || p.passedThisRound || p.currentBid > 0) continue;
+      this.clock.setTimeout(() => this.botBid(uid), botThinkDelay());
+    }
+  }
+
+  /** 봇 비딩 heuristic: 60% 확률로 optimal+1 bid, 40% 확률로 pass. */
+  private botBid(userId: string) {
+    if (this.state.phase !== "bidding") return;
+    const p = this.state.players.get(userId);
+    if (!p || p.passedThisRound || p.currentBid > 0) return;
+
+    // 현재 최저 선언 확인 - 봇은 그보다 1 낮게 선언 시도
+    const passed = new Set<string>();
+    for (const uid of this.playerOrderSeats) {
+      const pp = this.state.players.get(uid);
+      if (pp?.passedThisRound) passed.add(uid);
+    }
+    const existingBids = this.roundBids.map((b) => b.value);
+    const curMin = existingBids.length > 0 ? Math.min(...existingBids) : null;
+    const optimal = this.state.optimalMoves;
+    let target: number | null = optimal + 1;
+    if (curMin !== null) {
+      if (curMin <= optimal) {
+        // 하한 도달 — pass
+        target = null;
+      } else {
+        target = Math.max(optimal, curMin - 1);
+        // 최적값 미만은 금지. optimal 이 바로 아래이면 그 값 시도 (ties OK — seq 선두 우선)
+        if (target < optimal) target = null;
+      }
+    }
+
+    if (target === null || Math.random() > 0.6) {
+      // pass
+      p.passedThisRound = true;
+      this.broadcast("pass_placed", { userId });
+      this.checkBiddingDone();
+      return;
+    }
+
+    // bid 시도
+    const seq = ++this.bidSeqCounter;
+    this.roundBids.push({ userId, value: target, seq });
+    p.currentBid = target;
+    this.broadcast("bid_placed", { userId, value: target, seq });
+
+    void getServiceClient()
+      .from("tower_equation_bids")
+      .insert({
+        session_id: this.state.sessionId,
+        round: this.state.round,
+        user_id: userId,
+        bid: target,
+        seq,
+      })
+      .then(({ error }) => {
+        if (error) console.error(`[tower:${this.roomId}] bot bid insert:`, error.message);
+      });
+
+    this.checkBiddingDone();
+  }
+
+  /**
+   * 봇 챌린지: move 를 bid-1 회까지 랜덤으로 시도하고, 2회마다 submit 시도.
+   * 유효한 수식 못 찾으면 bid 소모 후 가장 target 에 가까운 타워 submit.
+   */
+  private botChallengeStep(userId: string) {
+    if (this.state.phase !== "challenge") return;
+    if (this.state.challengerId !== userId) return;
+    if (!this.currentBoard) return;
+
+    const bid = this.state.challengerBid;
+    const used = this.state.movesUsed;
+
+    // 2회 이동마다 혹은 bid-1 도달 시 submit 시도
+    const shouldSubmit = used > 0 && (used % 2 === 0 || used >= bid - 1);
+
+    if (shouldSubmit) {
+      const best = this.pickBestTower();
+      if (best !== null && best.exactMatch) {
+        this.botSubmit(userId, best.tower);
+        return;
+      }
+      // 마지막 턴이면 그래도 제출
+      if (used >= bid - 1) {
+        if (best) {
+          this.botSubmit(userId, best.tower);
+        } else {
+          this.botSubmit(userId, 0);
+        }
+        return;
+      }
+    }
+
+    // 다음 move 시도
+    if (used >= bid) {
+      // bid 초과 금지 — 제출
+      const best = this.pickBestTower();
+      this.botSubmit(userId, best?.tower ?? 0);
+      return;
+    }
+
+    const move = this.pickRandomLegalMove();
+    if (!move) {
+      // 움직일 수 없음 → 즉시 제출
+      const best = this.pickBestTower();
+      this.botSubmit(userId, best?.tower ?? 0);
+      return;
+    }
+
+    // 직접 보드/상태 갱신 (handleMove 재사용은 client 필요)
+    this.currentBoard = applyMove(this.currentBoard, move.from, move.to);
+    this.syncTowersToState();
+    this.state.movesUsed += 1;
+    this.broadcast("move_applied", { userId, from: move.from, to: move.to, movesUsed: this.state.movesUsed });
+    this.logMove(userId, "move", { from: move.from, to: move.to });
+
+    if (this.state.movesUsed > this.state.challengerBid) {
+      this.resolveChallenge(false, null, "over_bid");
+      return;
+    }
+
+    // 다음 스텝 스케줄
+    this.clock.setTimeout(() => this.botChallengeStep(userId), botThinkDelay(500, 1200));
+  }
+
+  private botSubmit(userId: string, towerIndex: number) {
+    if (!this.currentBoard) return;
+    if (towerIndex < 0 || towerIndex >= this.currentBoard.towers.length) {
+      towerIndex = 0;
+    }
+    const list = towerBlocks(this.currentBoard, towerIndex);
+    const ok = matchesTarget(list, this.state.targetNumber);
+    if (!ok) {
+      this.logMove(userId, "submit", { tower: towerIndex, result: "wrong" });
+      this.resolveChallenge(false, towerIndex, "wrong_formula");
+      return;
+    }
+    if (this.state.movesUsed > this.state.challengerBid) {
+      this.logMove(userId, "submit", { tower: towerIndex, result: "over_bid" });
+      this.resolveChallenge(false, towerIndex, "over_bid");
+      return;
+    }
+    this.logMove(userId, "submit", { tower: towerIndex, result: "ok" });
+    this.resolveChallenge(true, towerIndex, "ok");
+  }
+
+  /** 각 타워를 평가해 target 과 정확히 매치되는 첫 타워, 또는 (에러 아닌) 평가 가능한 첫 타워 반환. */
+  private pickBestTower(): { tower: number; exactMatch: boolean } | null {
+    if (!this.currentBoard) return null;
+    let fallback: number | null = null;
+    for (let i = 0; i < this.currentBoard.towers.length; i++) {
+      const list = towerBlocks(this.currentBoard, i);
+      if (list.length === 0) continue;
+      if (matchesTarget(list, this.state.targetNumber)) {
+        return { tower: i, exactMatch: true };
+      }
+      if (fallback === null) fallback = i;
+    }
+    return fallback === null ? null : { tower: fallback, exactMatch: false };
+  }
+
+  /** 랜덤한 valid move(from→to) 하나. */
+  private pickRandomLegalMove(): { from: number; to: number } | null {
+    if (!this.currentBoard) return null;
+    const n = this.currentBoard.towers.length;
+    const candidates: Array<{ from: number; to: number }> = [];
+    for (let from = 0; from < n; from++) {
+      if (this.currentBoard.towers[from].length === 0) continue;
+      for (let to = 0; to < n; to++) {
+        if (from === to) continue;
+        candidates.push({ from, to });
+      }
+    }
+    if (candidates.length === 0) return null;
+    return candidates[Math.floor(Math.random() * candidates.length)];
+  }
 }
 
 function formulaString(blocks: Block[]): string {

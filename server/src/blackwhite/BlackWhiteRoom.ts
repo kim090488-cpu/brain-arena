@@ -5,7 +5,9 @@ import {
 } from "./schema/BlackWhiteState";
 import { getServiceClient } from "../lib/supabase";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, isPracticeSession, pointsForRank } from "../lib/tournament/scoring";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import { ALL_TILES, colorOf, TILES_PER_PLAYER, type Tile } from "./rules/tiles";
 import {
   finalWinner,
@@ -113,9 +115,59 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
     this.onMessage("submit", (c, p) => this.handleSubmit(c, p));
     this.onMessage("rematch", (c, _p) => this.handleRematch(c));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(
+        `[blackwhite:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`,
+      );
+      // 1-on-1: 즉시 상대 승으로 종료
+      if (this.state.phase !== "ended") {
+        void this.endGame("forfeit", userId);
+      }
+    });
+
+    // 봇 자동 참가 (player_order 중 is_bot 유저)
+    await this.autoJoinBots();
+
     console.log(
       `[blackwhite:${this.roomId}] created session=${session.id} first_leader=${firstLeader}`,
     );
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들을 state.players 에 등록.
+   * 봇은 Colyseus client 없이 서버 자체적으로 "접속 완료" 상태로 둠.
+   * 사람 참가자가 WebSocket 접속하면 total=2 가 되어 게임 시작.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const side: Side = idx === 0 ? "a" : "b";
+      const p = new BlackWhitePlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.side = side;
+      p.connected = true;
+      this.state.players.set(botId, p);
+      console.log(
+        `[blackwhite:${this.roomId}] bot joined ${p.nickname} side=${side}`,
+      );
+    }
+    // 봇만 있고 사람이 아직 안 들어온 경우, 사람 onJoin 이 size=2 트리거.
+    if (!this.started && this.state.players.size === 2) {
+      this.started = true;
+      this.startRound(1);
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -244,6 +296,7 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
       deadline: this.state.turnDeadline,
     });
     console.log(`[blackwhite:${this.roomId}] round ${round} leader=${this.state.leaderSide}`);
+    this.scheduleBotIfTurn();
   }
 
   private armTurnTimer() {
@@ -309,10 +362,61 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
       });
       // 후 입장에선 새 턴 타이머가 다시 돌아간다(총 30초로 리셋).
       this.armTurnTimer();
+      this.scheduleBotIfTurn();
     } else {
       this.state.followerColor = colorOf(tile);
       this.resolveRound();
     }
+  }
+
+  /** 봇 턴이면 사고 시간 후 자동 제출 스케줄. */
+  private scheduleBotIfTurn() {
+    if (this.state.phase !== "playing") return;
+    const expectingLeader = this.state.roundPhase === "leader_submit";
+    const expectingFollower = this.state.roundPhase === "follower_submit";
+    if (!expectingLeader && !expectingFollower) return;
+    const expectedSide: Side = expectingLeader
+      ? (this.state.leaderSide as Side)
+      : this.otherSide(this.state.leaderSide as Side);
+    const userId = this.playerOrder[expectedSide === "a" ? 0 : 1];
+    if (!isBotUserId(userId)) return;
+    if (this.currentPending[expectedSide] !== null) return;
+
+    this.clock.setTimeout(() => this.botSubmit(expectedSide), botThinkDelay());
+  }
+
+  /**
+   * 봇 heuristic (흑과 백):
+   *   - 선: 남은 타일 중 중간값(3~5) 우선 — 색/숫자 모두 중앙 선호
+   *   - 후: 선 색을 보고 동일 색 중 큰 수 선택 (이기려 함). 불가하면 상대 색 중 작은 수 (버리기)
+   */
+  private botSubmit(side: Side) {
+    if (this.state.phase !== "playing") return;
+    if (this.currentPending[side] !== null) return;
+    const used = this.usedTiles[side];
+    const remaining = ALL_TILES.filter((t) => !used.has(t));
+    if (remaining.length === 0) return;
+
+    const isLeader = side === this.state.leaderSide;
+    let pick: Tile;
+    if (isLeader) {
+      // 중간값 선호: 거리 |t - 4| 작은 쪽
+      const sorted = [...remaining].sort((a, b) => Math.abs(a - 4) - Math.abs(b - 4));
+      pick = sorted[0];
+    } else {
+      const leaderColor = this.state.leaderColor as "black" | "white" | "";
+      const sameColor = remaining.filter((t) => colorOf(t) === leaderColor);
+      if (sameColor.length > 0) {
+        // 선 색과 같은 색 중 가장 큰 수 (이기려 함)
+        sameColor.sort((a, b) => b - a);
+        pick = sameColor[0];
+      } else {
+        // 다른 색만 남음 → 작은 수 (버리기)
+        const other = [...remaining].sort((a, b) => a - b);
+        pick = other[0];
+      }
+    }
+    this.applyPending(side, pick, true);
   }
 
   private resolveRound() {
@@ -522,7 +626,13 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
     const aScore = a?.score ?? 0;
     const bScore = b?.score ?? 0;
 
-    // 포인트 공식: 2인 → scale = 1 + 0.1*(2-2) = 1. 승 100, 패 70. 무승부는 둘 다 70.
+    // 연습 세션(봇 포함) 여부 — 모든 포인트 0 + profiles 업데이트 skip.
+    const isPractice = isPracticeSession(this.playerOrder);
+
+    // 1:1 포인트 공식: 승 +100, 패 -50, 무승부(공동 1위) 0. (2계정 어뷰징 방지로 패자 마이너스)
+    // 중도 포기자는 rank 와 무관하게 FORFEIT_PENALTY_POINTS.
+    const aForfeited = a?.forfeited === true;
+    const bForfeited = b?.forfeited === true;
     const resultRows: Array<{
       session_id: string;
       user_id: string;
@@ -532,44 +642,49 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
       payload: Record<string, unknown>;
     }> = [];
     if (winnerSide === "draw") {
+      const drawPoints = pointsForRank(1, 2, { tiedAtFirst: true });
       resultRows.push(
         {
           session_id: this.state.sessionId,
           user_id: aUser,
           rank: 1,
-          points_awarded: 70,
+          points_awarded: isPractice ? 0 : aForfeited ? FORFEIT_PENALTY_POINTS : drawPoints,
           final_score: aScore,
-          payload: { side: "a", draw: true },
+          payload: { side: "a", draw: true, forfeited: aForfeited },
         },
         {
           session_id: this.state.sessionId,
           user_id: bUser,
           rank: 1,
-          points_awarded: 70,
+          points_awarded: isPractice ? 0 : bForfeited ? FORFEIT_PENALTY_POINTS : drawPoints,
           final_score: bScore,
-          payload: { side: "b", draw: true },
+          payload: { side: "b", draw: true, forfeited: bForfeited },
         },
       );
     } else {
       const loserUser = winnerUserId === aUser ? bUser : aUser;
       const winnerScore = winnerUserId === aUser ? aScore : bScore;
       const loserScore = winnerUserId === aUser ? bScore : aScore;
+      const winnerForfeited = winnerUserId === aUser ? aForfeited : bForfeited;
+      const loserForfeited = winnerUserId === aUser ? bForfeited : aForfeited;
+      const winPoints = pointsForRank(1, 2);
+      const losePoints = pointsForRank(2, 2);
       resultRows.push(
         {
           session_id: this.state.sessionId,
           user_id: winnerUserId,
           rank: 1,
-          points_awarded: 100,
+          points_awarded: isPractice ? 0 : winnerForfeited ? FORFEIT_PENALTY_POINTS : winPoints,
           final_score: winnerScore,
-          payload: { side: winnerSide },
+          payload: { side: winnerSide, forfeited: winnerForfeited },
         },
         {
           session_id: this.state.sessionId,
           user_id: loserUser,
           rank: 2,
-          points_awarded: 70,
+          points_awarded: isPractice ? 0 : loserForfeited ? FORFEIT_PENALTY_POINTS : losePoints,
           final_score: loserScore,
-          payload: { side: winnerSide === "a" ? "b" : "a" },
+          payload: { side: winnerSide === "a" ? "b" : "a", forfeited: loserForfeited },
         },
       );
     }
@@ -633,27 +748,29 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
       if (error) console.error(`[blackwhite:${this.roomId}] rooms update:`, error.message);
     }
 
-    // 6) profiles
-    for (const r of resultRows) {
-      const isWinner = r.rank === 1 && winnerSide !== "draw";
-      const isDraw = winnerSide === "draw";
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points_awarded,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (!isWinner && !isDraw ? 1 : 0),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.user_id);
-      if (error)
-        console.error(`[blackwhite:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+    // 6) profiles — 연습 세션에서는 skip
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const isWinner = r.rank === 1 && winnerSide !== "draw";
+        const isDraw = winnerSide === "draw";
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points_awarded,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (!isWinner && !isDraw ? 1 : 0),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.user_id);
+        if (error)
+          console.error(`[blackwhite:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+      }
     }
 
     console.log(

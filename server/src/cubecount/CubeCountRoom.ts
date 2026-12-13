@@ -2,7 +2,9 @@ import { Client, Delayed, Room } from "colyseus";
 import { CubeCountPlayerState, CubeCountState } from "./schema/CubeCountState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { isBotUserId, loadBotProfiles } from "../lib/bot";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, pointsForRank, isPracticeSession } from "../lib/tournament/scoring";
 import {
   DEFAULT_TOTAL_STAGES,
   flattenMap,
@@ -104,9 +106,47 @@ export class CubeCountRoom extends Room<CubeCountState> {
     this.onMessage("ping", (client) => client.send("pong", { ts: Date.now() }));
     this.onMessage("guess", (client, payload) => this.handleGuess(client, payload));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(`[cubecount:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`);
+      client.leave();
+    });
+
+    await this.autoJoinBots();
+
     console.log(
       `[cubecount:${this.roomId}] created session=${session.id} players=${this.playerOrder.length} seed=${this.state.seedBase}`,
     );
+  }
+
+  /** player_order 중 봇 user_id 들을 state.players 에 등록. */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const p = new CubeCountPlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.sessionIndex = idx;
+      p.connected = true;
+      this.state.players.set(botId, p);
+      console.log(
+        `[cubecount:${this.roomId}] bot joined ${p.nickname} seat=${idx}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startStage(1);
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -243,6 +283,55 @@ export class CubeCountRoom extends Room<CubeCountState> {
     console.log(
       `[cubecount:${this.roomId}] stage ${stage}/${this.state.totalStages} correct=${this.correctAnswer} size=${size}`,
     );
+    this.scheduleBotsForStage(stage);
+  }
+
+  /**
+   * 각 봇에게 이 스테이지에 1회 guess 시도 스케줄.
+   * 70% 정답, 30% 오답(정답 ±1~5). 지연 3~8초.
+   */
+  private scheduleBotsForStage(stage: number) {
+    this.state.players.forEach((p) => {
+      if (!isBotUserId(p.userId)) return;
+      const botId = p.userId;
+      const delay = 3000 + Math.floor(Math.random() * 5000);
+      this.clock.setTimeout(() => {
+        if (this.state.phase !== "playing") return;
+        if (this.state.stage !== stage) return;
+        const player = this.state.players.get(botId);
+        if (!player) return;
+        if (player.lockUntil > Date.now()) return;
+        const correct = Math.random() < 0.7;
+        let value: number;
+        if (correct) {
+          value = this.correctAnswer;
+        } else {
+          const delta = (Math.floor(Math.random() * 5) + 1) * (Math.random() < 0.5 ? -1 : 1);
+          value = Math.max(0, this.correctAnswer + delta);
+        }
+        this.botGuess(botId, value);
+      }, delay);
+    });
+  }
+
+  /** 봇 guess: handleGuess 의 서버-사이드 미러. client.send 없이. */
+  private botGuess(userId: string, value: number) {
+    if (this.state.phase !== "playing") return;
+    const player = this.state.players.get(userId);
+    if (!player) return;
+    const now = Date.now();
+    if (player.lockUntil > now) return;
+    if (value === this.correctAnswer) {
+      this.finishStage(userId);
+      return;
+    }
+    const lockSec = lockSecondsFor(this.state.stage);
+    player.lockUntil = now + lockSec * 1000;
+    this.broadcast("player_wrong", {
+      userId,
+      sessionIndex: player.sessionIndex,
+      lockUntil: player.lockUntil,
+    });
   }
 
   private finishStage(winnerUserId: string | null) {
@@ -384,12 +473,15 @@ export class CubeCountRoom extends Room<CubeCountState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const n = this.playerOrder.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     const resultRows = rankings.map((r) => {
-      const baseByRank =
-        r.rank === 1 ? 100 : r.rank === 2 ? 70 : r.rank === 3 ? 50 : 30;
-      const points = Math.round(baseByRank * scale);
+      const player = this.state.players.get(r.userId);
+      const points = isPractice
+        ? 0
+        : player?.forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : pointsForRank(r.rank, n);
       return {
         session_id: this.state.sessionId,
         user_id: r.userId,
@@ -437,25 +529,27 @@ export class CubeCountRoom extends Room<CubeCountState> {
     }
 
     // 5) profiles
-    for (const r of resultRows) {
-      const isWinner = r.rank === 1;
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points_awarded,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (isWinner ? 0 : 1),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.user_id);
-      if (error)
-        console.error(`[cubecount:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const isWinner = r.rank === 1;
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points_awarded,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (isWinner ? 0 : 1),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.user_id);
+        if (error)
+          console.error(`[cubecount:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+      }
     }
 
     console.log(

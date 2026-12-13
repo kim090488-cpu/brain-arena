@@ -354,6 +354,74 @@ export async function startGame(roomId: string) {
 }
 
 // ================================================================
+// AI 봇: 방에 추가
+// ================================================================
+
+/**
+ * 방에 AI 봇 플레이어 추가.
+ * 호스트만 호출 가능. profiles 의 is_bot=true 중 아직 이 방에 없는 봇 1명을 random seat에 insert.
+ * 봇은 is_ready=true 로 바로 시작 준비됨.
+ */
+export async function addBotToRoom(
+  roomId: string,
+): Promise<{ ok: true; botUserId: string } | { ok: false; error: string }> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "로그인이 필요합니다." };
+
+  const service = getServiceClient();
+
+  // 1) 방 상태 확인 + 호스트 권한 체크
+  const { data: room } = await service
+    .from("rooms")
+    .select("id, host_id, status, max_players")
+    .eq("id", roomId)
+    .maybeSingle();
+  if (!room) return { ok: false, error: "방을 찾을 수 없습니다." };
+  if (room.status !== "waiting") return { ok: false, error: "이미 시작된 방입니다." };
+  if (room.host_id !== user.id) return { ok: false, error: "방장만 AI를 추가할 수 있습니다." };
+
+  // 2) 현재 참가자 조회
+  const { data: cur } = await service
+    .from("room_players")
+    .select("user_id, seat_index")
+    .eq("room_id", roomId);
+  const current = cur ?? [];
+  if (current.length >= room.max_players) {
+    return { ok: false, error: "방이 가득 찼습니다." };
+  }
+
+  // 3) 이 방에 아직 없는 봇 1명 pick
+  const takenUserIds = new Set(current.map((p) => p.user_id));
+  const { data: bots } = await service
+    .from("profiles")
+    .select("id")
+    .eq("is_bot", true);
+  const available = (bots ?? []).filter((b) => !takenUserIds.has(b.id));
+  if (available.length === 0) return { ok: false, error: "사용 가능한 AI 봇이 없습니다." };
+  const chosen = available[Math.floor(Math.random() * available.length)];
+
+  // 4) 빈 seat 찾기
+  const usedSeats = new Set(current.map((p) => p.seat_index));
+  let seat = 0;
+  while (usedSeats.has(seat)) seat++;
+
+  // 5) insert — 봇은 is_ready=true 로 바로 준비 완료
+  const { error } = await service.from("room_players").insert({
+    room_id: roomId,
+    user_id: chosen.id,
+    seat_index: seat,
+    is_ready: true,
+  });
+  if (error) return { ok: false, error: error.message };
+
+  revalidatePath(`/rooms/${roomId}`);
+  return { ok: true, botUserId: chosen.id };
+}
+
+// ================================================================
 // 흑과 백: 재대결 + 빠른 매칭
 // ================================================================
 

@@ -9,6 +9,8 @@ import {
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, isPracticeSession, pointsForRank } from "../lib/tournament/scoring";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import {
   countFives,
   createEmptyBoard,
@@ -208,6 +210,34 @@ export class PointOmokRoom extends Room<OmokState> {
     });
 
     this.setupMessages();
+
+    // 봇 자동 참가 (player_order 중 is_bot 유저)
+    await this.autoJoinBots();
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들의 state.players.connected=true 로 전환.
+   * 봇은 Colyseus client 없이 "접속 완료" 상태로 둠. 사람이 접속해 모두 차면 자동 시작.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrderSeats.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const p = this.state.players.get(botId);
+      if (!p) continue;
+      const profile = profiles.find((pr) => pr.id === botId);
+      if (profile?.username) p.nickname = profile.username;
+      if (profile?.avatar_url) p.avatarUrl = profile.avatar_url;
+      p.connected = true;
+      console.log(
+        `[omok:${this.roomId}] bot joined ${p.nickname}(${botId.slice(0, 8)})`,
+      );
+    }
+    if (!this.started && this.allSeatsConnected()) {
+      this.started = true;
+      this.startRound(1);
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -340,6 +370,26 @@ export class PointOmokRoom extends Room<OmokState> {
         this.resolveBids();
       }
     });
+
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(
+        `[omok:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`,
+      );
+      // 1v1: 즉시 상대 승으로 종료. multi: 그냥 leave 하고 게임 계속.
+      if (this.state.mode === "1v1") {
+        if (this.state.phase !== "ended" && !this.finalized) {
+          void this.endGame("forfeit", this.otherUserId(userId));
+        }
+      } else {
+        client.leave();
+      }
+    });
   }
 
   // ------------------------------------------------------------
@@ -414,6 +464,9 @@ export class PointOmokRoom extends Room<OmokState> {
       }
       this.applyChosenPositions(auto);
     });
+
+    // 선택자가 봇이면 스케줄. bidding 봇도 bidding 전환 시 스케줄.
+    this.scheduleBotChooserIfTurn();
   }
 
   private pickChooser(round: number): string {
@@ -470,6 +523,9 @@ export class PointOmokRoom extends Room<OmokState> {
       }
       this.resolveBids();
     });
+
+    // 봇 플레이어 bidding 자동 제출 스케줄
+    this.scheduleBotBidders();
   }
 
   private resolveBids() {
@@ -702,19 +758,30 @@ export class PointOmokRoom extends Room<OmokState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const n = this.playerOrderSeats.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
-    const baseByRank = (r: number) =>
-      r === 1 ? 100 : r === 2 ? 70 : r === 3 ? 50 : 30;
+    const is1v1 = this.state.mode === "1v1";
+    // 연습 세션(봇 포함) 여부 — 모든 포인트 0 + profiles 업데이트 skip.
+    const isPractice = isPracticeSession(this.playerOrderSeats);
+    // 1v1 은 공동 1위(무승부) 인지 미리 확인해둔다.
+    const topCount = Array.from(rankByUser.values()).filter((v) => v === 1).length;
+    const tiedAtFirst = is1v1 && topCount >= 2;
     const resultRows = rows.map((r) => {
       const rank = rankByUser.get(r.userId) ?? n;
-      const pts = Math.round(baseByRank(rank) * scale);
+      const player = this.state.players.get(r.userId);
+      const forfeited = player?.forfeited === true;
+      const pts = isPractice
+        ? 0
+        : forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : is1v1
+            ? pointsForRank(rank, 2, { tiedAtFirst })
+            : pointsForRank(rank, n);
       return {
         session_id: this.state.sessionId,
         user_id: r.userId,
         rank,
         points_awarded: pts,
         final_score: r.fiveCount,
-        payload: { stonesPlaced: r.stonesPlaced, fiveCount: r.fiveCount },
+        payload: { stonesPlaced: r.stonesPlaced, fiveCount: r.fiveCount, forfeited },
       };
     });
 
@@ -785,27 +852,151 @@ export class PointOmokRoom extends Room<OmokState> {
       if (error) console.error(`[omok:${this.roomId}] rooms update:`, error.message);
     }
 
-    // 6) profiles — 포인트/승패 반영
-    for (const r of resultRows) {
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const isWinner = r.user_id === this.state.winnerId && !!this.state.winnerId;
-      await sb
-        .from("profiles")
-        .update({
-          total_points: (prof.total_points as number) + r.points_awarded,
-          wins: (prof.wins as number) + (isWinner ? 1 : 0),
-          losses: (prof.losses as number) + (!isWinner && !!this.state.winnerId ? 1 : 0),
-          games_played: (prof.games_played as number) + 1,
-        })
-        .eq("id", r.user_id);
+    // 6) profiles — 포인트/승패 반영. 연습 세션이면 skip.
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const isWinner = r.user_id === this.state.winnerId && !!this.state.winnerId;
+        await sb
+          .from("profiles")
+          .update({
+            total_points: (prof.total_points as number) + r.points_awarded,
+            wins: (prof.wins as number) + (isWinner ? 1 : 0),
+            losses: (prof.losses as number) + (!isWinner && !!this.state.winnerId ? 1 : 0),
+            games_played: (prof.games_played as number) + 1,
+          })
+          .eq("id", r.user_id);
+      }
     }
 
     return resultRows.map((r) => ({ userId: r.user_id, pointsAwarded: r.points_awarded }));
+  }
+
+  // ------------------------------------------------------------
+  // 봇 AI
+  // ------------------------------------------------------------
+
+  /** choosing phase: chooserUserId 가 봇이면 생각 시간 후 자동으로 3연속 빈 셀 선택. */
+  private scheduleBotChooserIfTurn() {
+    if (this.state.phase !== "choosing") return;
+    const chooser = this.state.chooserUserId;
+    if (!isBotUserId(chooser)) return;
+    this.clock.setTimeout(() => {
+      if (this.state.phase !== "choosing") return;
+      if (this.state.chooserUserId !== chooser) return;
+      const positions = this.botPickPositions();
+      if (!positions) {
+        // 서버의 기존 phase timeout 로직이 pickAutoPositions / finishRoundNoStones 처리.
+        return;
+      }
+      const check = validateContiguousTriple(
+        this.board,
+        positions,
+        this.rules.positions_per_round,
+      );
+      if (!check.ok) return;
+      this.applyChosenPositions(positions);
+    }, botThinkDelay());
+  }
+
+  /** bidding phase: 각 봇이 생각 시간 후 자동 bid 제출. */
+  private scheduleBotBidders() {
+    if (this.state.phase !== "bidding") return;
+    for (const uid of this.playerOrderSeats) {
+      if (!isBotUserId(uid)) continue;
+      if (this.pendingBids.has(uid)) continue;
+      if (!this.isActive(uid)) continue;
+      this.clock.setTimeout(() => {
+        if (this.state.phase !== "bidding") return;
+        if (this.pendingBids.has(uid)) return;
+        this.botSubmitBid(uid);
+      }, botThinkDelay());
+    }
+  }
+
+  /** 봇 heuristic: 보드에서 3연속 빈 셀을 가로/세로/대각선으로 스캔. */
+  private botPickPositions(): Coord[] | null {
+    const size = this.rules.board_size;
+    const k = this.rules.positions_per_round;
+    const dirs: Array<[number, number]> = [
+      [0, 1],
+      [1, 0],
+      [1, 1],
+      [1, -1],
+    ];
+    const starts: Coord[] = [];
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) starts.push({ r, c });
+    }
+    // 무작위 셔플
+    for (let i = starts.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [starts[i], starts[j]] = [starts[j], starts[i]];
+    }
+    for (const s of starts) {
+      for (const [dr, dc] of dirs) {
+        const line: Coord[] = [];
+        let ok = true;
+        for (let i = 0; i < k; i++) {
+          const rr = s.r + dr * i;
+          const cc = s.c + dc * i;
+          if (rr < 0 || rr >= size || cc < 0 || cc >= size) {
+            ok = false;
+            break;
+          }
+          if (this.board[rr][cc] !== null) {
+            ok = false;
+            break;
+          }
+          line.push({ r: rr, c: cc });
+        }
+        if (ok) return line;
+      }
+    }
+    return null;
+  }
+
+  /** 봇 bid: 각 위치에 (남은포인트 / 3) ± noise. 최소선 보장. */
+  private botSubmitBid(userId: string) {
+    const k = this.rules.positions_per_round;
+    const minBid = this.rules.min_bid_per_position;
+    const available = this.pointsByUser.get(userId) ?? 0;
+    if (!canBidThisRound(available, k, minBid)) return;
+    const amounts: number[] = [];
+    let remaining = available;
+    for (let i = 0; i < k; i++) {
+      const slotsLeft = k - i;
+      const minReserve = (slotsLeft - 1) * minBid;
+      const maxAllowed = Math.max(minBid, remaining - minReserve);
+      const base = Math.floor(remaining / slotsLeft);
+      // ± 20% noise
+      const noise = Math.floor(base * 0.4 * (Math.random() - 0.5));
+      let bid = base + noise;
+      if (bid < minBid) bid = minBid;
+      if (bid > maxAllowed) bid = maxAllowed;
+      amounts.push(bid);
+      remaining -= bid;
+    }
+    const v = validateBid(amounts, k, minBid, available);
+    if (!v.ok) {
+      // fallback: 전부 최소값
+      const fallback = Array<number>(k).fill(minBid);
+      this.pendingBids.set(userId, fallback);
+    } else {
+      this.pendingBids.set(userId, amounts);
+    }
+    const p = this.state.players.get(userId);
+    if (p) p.hasSubmitted = true;
+    this.broadcast("bid_received", { userId });
+    if (this.allEligibleSubmitted()) {
+      this.clearPhaseTimer();
+      this.resolveBids();
+    }
   }
 
   // ------------------------------------------------------------

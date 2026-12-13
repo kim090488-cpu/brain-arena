@@ -6,8 +6,10 @@ import {
 } from "./schema/ArcheryState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { isBotUserId, loadBotProfiles } from "../lib/bot";
 import { validateFormula } from "../lib/formula/validator";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, isPracticeSession, pointsForRank } from "../lib/tournament/scoring";
 import { generateBoard, RING_POINTS, RING_SIZES, type TargetBoard } from "./rules/target";
 import { offsetOf, totalScore, type Ownership, type Team } from "./rules/bonus";
 
@@ -164,9 +166,59 @@ export class ArcheryRoom extends Room<ArcheryState> {
     this.onMessage("pass", (c, _p) => this.handlePass(c));
     this.onMessage("rematch", (c, _p) => this.handleRematch(c));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(
+        `[archery:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`,
+      );
+      // 1v1: 즉시 상대 side 승으로 종료
+      if (this.state.phase !== "ended") {
+        const forfeitSide = p.side as Team;
+        void this.endGame("forfeit", forfeitSide === "a" ? "b" : "a");
+      }
+    });
+
+    await this.autoJoinBots();
+
     console.log(
       `[archery:${this.roomId}] created session=${session.id} 1v1 seed=${seed}`,
     );
+  }
+
+  /** player_order 중 봇 user_id 를 state.players 에 등록. */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const side: Team = idx === 0 ? "a" : "b";
+      const p = new ArcheryPlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.side = side;
+      p.teamIndex = 0;
+      p.connected = true;
+      p.needCardCount = 2;
+      const deck = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6];
+      for (const n of deck) p.remainingCards.push(n);
+      this.state.players.set(botId, p);
+      this.pendingCards[botId] = [];
+      console.log(
+        `[archery:${this.roomId}] bot joined ${p.nickname} side=${side}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startRound(1);
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -305,6 +357,34 @@ export class ArcheryRoom extends Room<ArcheryState> {
       phaseDeadline: this.state.phaseDeadline,
     });
     void this.logAction(null, "round_started", { round });
+    this.scheduleBotsPickCards(round);
+  }
+
+  /** card_select 단계에서 봇은 remainingCards 중 앞 2장 선택. 3~6초 지연. */
+  private scheduleBotsPickCards(round: number) {
+    this.state.players.forEach((p) => {
+      if (!isBotUserId(p.userId)) return;
+      const botId = p.userId;
+      const delay = 3000 + Math.floor(Math.random() * 3000);
+      this.clock.setTimeout(() => {
+        if (this.state.phase !== "card_select") return;
+        if (this.state.currentRound !== round) return;
+        const player = this.state.players.get(botId);
+        if (!player) return;
+        if (player.selectedCount >= player.needCardCount) return;
+        const need = player.needCardCount;
+        const remain = [...player.remainingCards];
+        if (remain.length < need) return;
+        const picked = remain.slice(0, need);
+        this.pendingCards[botId] = picked;
+        player.selectedCount = picked.length;
+        void this.logAction(botId, "pick_cards", { round });
+        const done = [...this.state.players.values()].every(
+          (pp) => pp.selectedCount === pp.needCardCount,
+        );
+        if (done) this.revealCards();
+      }, delay);
+    });
   }
 
   private revealCards() {
@@ -347,6 +427,120 @@ export class ArcheryRoom extends Room<ArcheryState> {
       phaseDeadline: this.state.phaseDeadline,
       cards: [...this.state.revealedCards],
     });
+    this.scheduleBotsBattle(this.state.currentRound);
+  }
+
+  /** battle 단계: 봇이 3~10초 간격으로 랜덤 수식 시도. 라운드 바뀌면 중단. */
+  private scheduleBotsBattle(round: number) {
+    this.state.players.forEach((p) => {
+      if (!isBotUserId(p.userId)) return;
+      const botId = p.userId;
+      const tick = () => {
+        if (this.state.phase !== "battle") return;
+        if (this.state.currentRound !== round) return;
+        const player = this.state.players.get(botId);
+        if (!player || player.passed) return;
+        const now = Date.now();
+        if (player.wrongLockUntil > now) {
+          const wait = player.wrongLockUntil - now + 500;
+          this.clock.setTimeout(tick, wait);
+          return;
+        }
+        this.botBattleAttempt(botId);
+        // 다음 시도
+        this.clock.setTimeout(tick, 3000 + Math.floor(Math.random() * 7000));
+      };
+      this.clock.setTimeout(tick, 3000 + Math.floor(Math.random() * 7000));
+    });
+  }
+
+  /** 봇 전투 시도: 최대 3회 랜덤 수식 생성 → 유효한 조합 찾으면 빈 셀 하나 claim. */
+  private botBattleAttempt(userId: string) {
+    const player = this.state.players.get(userId);
+    if (!player) return;
+    if (this.state.phase !== "battle") return;
+    const now = Date.now();
+    if (player.wrongLockUntil > now) return;
+    const allowedNumbers = [...this.state.revealedCards];
+    if (allowedNumbers.length < 2) return;
+
+    const emptyCells = this.state.cells.filter((c) => !c.owner);
+    if (emptyCells.length === 0) return;
+
+    const ops = ["+", "-", "*"];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const a = allowedNumbers[Math.floor(Math.random() * allowedNumbers.length)];
+      const b = allowedNumbers[Math.floor(Math.random() * allowedNumbers.length)];
+      const op = ops[Math.floor(Math.random() * ops.length)];
+      const formula = `${a}${op}${b}`;
+      const v = validateFormula(formula, {
+        allowedNumbers,
+        requireAllNumbersUsed: this.state.useAllFour,
+      });
+      if (!v.ok) continue;
+      if (!v.value.isInteger()) continue;
+      const targetCell = emptyCells.find((c) => BigInt(c.value) === v.value.n);
+      if (!targetCell) continue;
+      if (targetCell.owner) continue;
+
+      // claim
+      targetCell.owner = player.side;
+      targetCell.ownerUserId = userId;
+      targetCell.formula = v.normalized;
+      targetCell.claimedAt = now;
+
+      const own = this.ownership();
+      const { a: sA, b: sB, bonuses } = totalScore(own, RING_POINTS);
+      this.state.scoreA = Math.min(255, sA);
+      this.state.scoreB = Math.min(255, sB);
+      this.state.cells.forEach((c) => (c.bonus = false));
+      for (const bn of bonuses) {
+        for (const i of bn.indices) {
+          const idx = offsetOf(bn.ring) + i;
+          const t = this.state.cells[idx];
+          if (t) t.bonus = true;
+        }
+      }
+      this.claimHistory.push({
+        round: this.state.currentRound,
+        userId,
+        side: player.side as Team,
+        ring: targetCell.ring,
+        index: targetCell.index,
+        value: targetCell.value,
+        formula: v.normalized,
+      });
+      void this.logAction(userId, "submit", {
+        round: this.state.currentRound,
+        ring: targetCell.ring,
+        index: targetCell.index,
+        formula: v.normalized,
+        ok: true,
+        reason: "ok",
+      });
+      this.broadcast("claim", {
+        round: this.state.currentRound,
+        ring: targetCell.ring,
+        index: targetCell.index,
+        value: targetCell.value,
+        side: player.side,
+        userId,
+        formula: v.normalized,
+        scoreA: this.state.scoreA,
+        scoreB: this.state.scoreB,
+        bonuses,
+      });
+      if (this.state.scoreA >= this.state.targetScore) {
+        void this.endGame("target_score", "a");
+        return;
+      }
+      if (this.state.scoreB >= this.state.targetScore) {
+        void this.endGame("target_score", "b");
+        return;
+      }
+      return;
+    }
+    // 모두 실패했으면 그냥 pass
   }
 
   private endRound() {
@@ -683,19 +877,33 @@ export class ArcheryRoom extends Room<ArcheryState> {
   ): Promise<Array<{ userId: string; pointsAwarded: number }>> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
-    const n = this.playerOrder.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
 
+    // 연습 세션(봇 포함) 여부 — 모든 포인트 0 + profiles 업데이트 skip.
+    const isPractice = isPracticeSession(this.playerOrder);
+
+    // 1:1 전용 게임. 승 +100, 패 -50, 무승부(공동 1위) 0.
     const resultRows = rankings.map((r) => {
-      const baseByRank = r.rank === 1 ? 100 : 70;
-      const points = Math.round(baseByRank * scale);
+      const player = this.state.players.get(r.userId);
+      const forfeited = player?.forfeited === true;
+      const points = isPractice
+        ? 0
+        : forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : winnerSide === "draw"
+            ? pointsForRank(1, 2, { tiedAtFirst: true })
+            : pointsForRank(r.rank, 2);
       return {
         session_id: this.state.sessionId,
         user_id: r.userId,
         rank: r.rank,
         points_awarded: points,
         final_score: r.side === "a" ? this.state.scoreA : this.state.scoreB,
-        payload: { side: r.side, team_index: r.teamIndex, winner_side: winnerSide },
+        payload: {
+          side: r.side,
+          team_index: r.teamIndex,
+          winner_side: winnerSide,
+          forfeited,
+        },
       };
     });
 
@@ -738,26 +946,28 @@ export class ArcheryRoom extends Room<ArcheryState> {
       if (error) console.error(`[archery:${this.roomId}] rooms update:`, error.message);
     }
 
-    for (const r of resultRows) {
-      const isWinner = r.rank === 1 && winnerSide !== "draw";
-      const isDraw = winnerSide === "draw";
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points_awarded,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (!isWinner && !isDraw ? 1 : 0),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.user_id);
-      if (error)
-        console.error(`[archery:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const isWinner = r.rank === 1 && winnerSide !== "draw";
+        const isDraw = winnerSide === "draw";
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points_awarded,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (!isWinner && !isDraw ? 1 : 0),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.user_id);
+        if (error)
+          console.error(`[archery:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+      }
     }
 
     console.log(

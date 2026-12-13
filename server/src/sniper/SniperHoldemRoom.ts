@@ -5,7 +5,9 @@ import {
 } from "./schema/SniperState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, pointsForRank, isPracticeSession } from "../lib/tournament/scoring";
 import { deal } from "./rules/deck";
 import {
   compareHands,
@@ -139,9 +141,185 @@ export class SniperHoldemRoom extends Room<SniperState> {
     this.onMessage("bet", (client, payload) => this.handleBet(client, payload));
     this.onMessage("snipe", (client, payload) => this.handleSnipe(client, payload));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      // 현재 핸드 즉시 폴드 처리 — 이후 핸드들도 chips=0이 아니어도 skip되도록 연동.
+      p.folded = true;
+      console.log(`[sniper:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`);
+      client.leave();
+    });
+
+    // 봇 자동 참가 (player_order 중 is_bot 유저)
+    await this.autoJoinBots();
+
     console.log(
       `[sniper:${this.roomId}] created session=${session.id} players=${this.playerOrder.length}`,
     );
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들을 state.players 에 등록.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const p = new SniperPlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.sessionIndex = idx;
+      p.connected = true;
+      p.chips = STARTING_CHIPS;
+      this.state.players.set(botId, p);
+      console.log(
+        `[sniper:${this.roomId}] bot joined ${p.nickname} seat=${idx}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startNextHand();
+    }
+  }
+
+  /** 현재 베팅 턴 유저가 봇이면 액션 스케줄. */
+  private scheduleBotIfTurn() {
+    if (this.state.phase !== "bet1" && this.state.phase !== "bet2") return;
+    const idx = this.state.currentPlayerIndex;
+    if (idx < 0) return;
+    const uid = this.playerOrder[idx];
+    if (!uid || !isBotUserId(uid)) return;
+    const snapshotPhase = this.state.phase;
+    const snapshotHand = this.state.currentHand;
+    const snapshotPlayer = idx;
+    this.clock.setTimeout(() => {
+      if (this.state.phase !== snapshotPhase) return;
+      if (this.state.currentHand !== snapshotHand) return;
+      if (this.state.currentPlayerIndex !== snapshotPlayer) return;
+      this.performBotBet(uid);
+    }, botThinkDelay());
+  }
+
+  /** 봇 1회 베팅 액션. */
+  private performBotBet(userId: string) {
+    const player = this.state.players.get(userId);
+    if (!player) return;
+    if (player.folded || player.allin) {
+      this.advanceTurn();
+      return;
+    }
+    const toCall = this.state.currentMaxBet - player.currentBet;
+    // 결정: call/check 70%, raise 20%, fold 10%
+    // 단 toCall=0 이면 fold 불가(이득 없음) → check 로 치환
+    const roll = Math.random();
+    let action: BetAction;
+    if (roll < 0.7) {
+      action = toCall === 0 ? { kind: "check" } : { kind: "call" };
+    } else if (roll < 0.9) {
+      action = { kind: "raise", amount: this.state.minRaise };
+    } else {
+      action = toCall === 0 ? { kind: "check" } : { kind: "fold" };
+    }
+
+    const result = this.applyBet(player, action);
+    if (!result.ok) {
+      // raise가 불가(상한/칩 부족)면 call/check 로 fallback
+      const fb: BetAction = toCall === 0 ? { kind: "check" } : { kind: "call" };
+      const fbResult = this.applyBet(player, fb);
+      if (!fbResult.ok) {
+        // 그래도 실패 — 폴드
+        this.applyBet(player, { kind: "fold" });
+        void this.logAction(userId, "fold", { auto: true, bot: true });
+        this.broadcast("bet_action", {
+          userId,
+          kind: "fold",
+          amount: 0,
+          pot: this.state.pot,
+          currentMaxBet: this.state.currentMaxBet,
+        });
+        this.advanceTurn();
+        return;
+      }
+      void this.logAction(userId, fb.kind, { bot: true, ...fbResult.log });
+      this.broadcast("bet_action", {
+        userId,
+        kind: fbResult.log.realKind ?? fb.kind,
+        amount: fbResult.log.amount ?? 0,
+        pot: this.state.pot,
+        currentMaxBet: this.state.currentMaxBet,
+      });
+      this.advanceTurn();
+      return;
+    }
+
+    const kindForLog = action.kind === "raise" ? "raise" : action.kind;
+    void this.logAction(userId, kindForLog, { bot: true, ...result.log });
+    this.broadcast("bet_action", {
+      userId,
+      kind: result.log.realKind ?? action.kind,
+      amount: result.log.amount ?? 0,
+      pot: this.state.pot,
+      currentMaxBet: this.state.currentMaxBet,
+    });
+    this.advanceTurn();
+  }
+
+  /** 저격 페이즈 시작 시 각 봇에 자동 저격 스케줄. */
+  private scheduleBotSnipes() {
+    const bots: string[] = [];
+    this.state.players.forEach((p) => {
+      if (isBotUserId(p.userId)) bots.push(p.userId);
+    });
+    if (bots.length === 0) return;
+    const snapshotHand = this.state.currentHand;
+    for (const botId of bots) {
+      this.clock.setTimeout(() => {
+        if (this.state.phase !== "sniping") return;
+        if (this.state.currentHand !== snapshotHand) return;
+        this.performBotSnipe(botId);
+      }, botThinkDelay(1200, 3000));
+    }
+  }
+
+  /** 봇 저격 선택: 70% skip, 30% 랜덤 대상 + 중간 랭크 예측. */
+  private performBotSnipe(userId: string) {
+    const player = this.state.players.get(userId);
+    if (!player || player.snipeSubmitted) return;
+    if (this.state.phase !== "sniping") return;
+
+    const active = this.activePlayers().filter((p) => p.userId !== userId);
+    let submission: SnipeSubmission;
+    if (active.length === 0 || Math.random() < 0.7) {
+      submission = "skip";
+    } else {
+      const target = active[Math.floor(Math.random() * active.length)];
+      // 중간 랭크 2개: one_pair, two_pair
+      const midRanks: HandRankLabel[] = ["one_pair", "two_pair"];
+      const predicted = midRanks[Math.floor(Math.random() * midRanks.length)];
+      submission = { target: target.userId, predicted };
+    }
+    this.snipeSubmissions.set(userId, submission);
+    player.snipeSubmitted = true;
+    void this.logAction(
+      userId,
+      submission === "skip" ? "snipe_skip" : "snipe_submit",
+      { bot: true },
+    );
+    this.broadcast("snipe_progress", {
+      submittedUserIds: Array.from(this.snipeSubmissions.keys()),
+      total: this.state.players.size,
+    });
+    if (this.snipeSubmissions.size >= this.state.players.size) {
+      this.endSniping();
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -265,6 +443,10 @@ export class SniperHoldemRoom extends Room<SniperState> {
         // 칩이 0이면 자동 폴드 (이번 핸드 참여 불가)
         p.folded = true;
       }
+      if (p.forfeited) {
+        // 중도 포기자는 매 핸드 자동 폴드 유지.
+        p.folded = true;
+      }
     });
 
     // 세션 전체에서 모두 칩 0이거나 1명만 남으면 조기 종료
@@ -354,6 +536,7 @@ export class SniperHoldemRoom extends Room<SniperState> {
         this.state.currentPlayerIndex = idx;
         this.armBetTimer();
         this.broadcastTurn();
+        this.scheduleBotIfTurn();
         return;
       }
     }
@@ -416,6 +599,7 @@ export class SniperHoldemRoom extends Room<SniperState> {
         this.state.currentPlayerIndex = next;
         this.armBetTimer();
         this.broadcastTurn();
+        this.scheduleBotIfTurn();
         return;
       }
     }
@@ -607,6 +791,8 @@ export class SniperHoldemRoom extends Room<SniperState> {
       snipeableTargets: this.activePlayers().map((p) => p.userId),
       ranks: HAND_RANK_LABELS,
     });
+
+    this.scheduleBotSnipes();
   }
 
   private handleSnipe(client: Client, payload: unknown) {
@@ -831,7 +1017,7 @@ export class SniperHoldemRoom extends Room<SniperState> {
     const players = Array.from(this.state.players.values());
     const sorted = [...players].sort((a, b) => b.chips - a.chips);
     const n = this.playerOrder.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     let currentRank = 0;
     let prevChips = Number.POSITIVE_INFINITY;
@@ -840,9 +1026,11 @@ export class SniperHoldemRoom extends Room<SniperState> {
         currentRank = i + 1;
         prevChips = p.chips;
       }
-      const base =
-        currentRank === 1 ? 100 : currentRank === 2 ? 70 : currentRank === 3 ? 50 : 30;
-      const points = Math.round(base * scale);
+      const points = isPractice
+        ? 0
+        : p.forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : pointsForRank(currentRank, n);
       return {
         userId: p.userId,
         nickname: p.nickname,
@@ -973,6 +1161,7 @@ export class SniperHoldemRoom extends Room<SniperState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const winner = rankings.find((r) => r.rank === 1);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     // 1) game_sessions
     {
@@ -1030,24 +1219,26 @@ export class SniperHoldemRoom extends Room<SniperState> {
     }
 
     // 5) profiles
-    for (const r of rankings) {
-      const isWinner = r.rank === 1;
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.userId)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (isWinner ? 0 : 1),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.userId);
-      if (error) console.error(`[sniper:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of rankings) {
+        const isWinner = r.rank === 1;
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.userId)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (isWinner ? 0 : 1),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.userId);
+        if (error) console.error(`[sniper:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+      }
     }
 
     return rankings.map((r) => ({ userId: r.userId, pointsAwarded: r.points }));

@@ -2,7 +2,9 @@ import { Client, Delayed, Room } from "colyseus";
 import { BaffleGameState, BafflePlayerState, SymbolState } from "./schema/BaffleGameState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { isBotUserId, loadBotProfiles } from "../lib/bot";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, pointsForRank, isPracticeSession } from "../lib/tournament/scoring";
 import { generateBalancedRuleSet } from "./rules/balance";
 import {
   SYMBOLS,
@@ -147,13 +149,151 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       client.send("pong", { ts: Date.now() });
     });
 
+    // 재접속 시 Colyseus 가 onJoin 을 재호출하지 않아 1회성 send 메시지(rule_templates) 를
+    // 받지 못함 → 클라가 접속 직후 이 메시지를 보내면 다시 전송.
+    this.onMessage("request_rule_templates", (client) => {
+      client.send("rule_templates", this.ruleTemplates);
+    });
+
     this.onMessage("trade", (client, payload) => {
       void this.handleTrade(client, payload);
     });
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(`[baffle:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`);
+      client.leave();
+    });
+
+    // 봇 자동 참가 (player_order 중 is_bot 유저)
+    await this.autoJoinBots();
+
     console.log(
       `[baffle:${this.roomId}] created session=${session.id} players=${this.playerOrder.length}`,
     );
+  }
+
+  /**
+   * player_order 에 있는 봇 user_id 들을 state.players 에 등록.
+   * 봇은 Colyseus client 없이 서버 자체적으로 "접속 완료" 상태로 둠.
+   * 사람 참가자가 WebSocket 접속하면 total=playerOrder.length 가 되어 게임 시작.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const p = new BafflePlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.sessionIndex = idx;
+      p.connected = true;
+      p.cash = STARTING_CASH;
+      p.totalAsset = STARTING_CASH;
+      for (const sym of SYMBOLS) p.holdings.set(sym, 0);
+      this.state.players.set(botId, p);
+      console.log(
+        `[baffle:${this.roomId}] bot joined ${p.nickname} seat=${idx}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startRound(1);
+    }
+  }
+
+  /**
+   * 라운드 시작 시 각 봇에게 2-4회 랜덤 거래를 스케줄링.
+   * 각 거래는 라운드 내 20-80s 구간의 랜덤 시점에 실행.
+   */
+  private scheduleBotTrades(roundIndex: number) {
+    const bots: string[] = [];
+    this.state.players.forEach((p) => {
+      if (isBotUserId(p.userId) && !p.forfeited) bots.push(p.userId);
+    });
+    if (bots.length === 0) return;
+
+    for (const botId of bots) {
+      const tradeCount = 2 + Math.floor(Math.random() * 3); // 2~4
+      for (let i = 0; i < tradeCount; i++) {
+        const delayMs = 20_000 + Math.floor(Math.random() * 60_000); // 20~80s
+        this.clock.setTimeout(() => {
+          if (this.state.phase !== "trading") return;
+          if (this.state.round !== roundIndex) return;
+          this.performBotTrade(botId);
+        }, delayMs);
+      }
+    }
+  }
+
+  /** 봇 1회 거래 수행 (랜덤 종목/side/qty, 현금·보유 bust 안 되게 자름). */
+  private performBotTrade(userId: string) {
+    const player = this.state.players.get(userId);
+    if (!player || player.forfeited) return;
+    if (this.state.phase !== "trading") return;
+    const symbol = SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)];
+    const symState = this.state.symbols.find((s) => s.symbol === symbol);
+    if (!symState) return;
+    const price = symState.price;
+    if (price <= 0) return;
+
+    // side 결정: 보유 중이면 50/50, 아니면 매수 선호.
+    const holding = player.holdings.get(symbol) ?? 0;
+    const side: "buy" | "sell" =
+      holding > 0 && Math.random() < 0.5 ? "sell" : "buy";
+
+    const desiredQty = 1 + Math.floor(Math.random() * 5); // 1~5
+    let qty = desiredQty;
+    if (side === "buy") {
+      const maxAffordable = Math.floor(player.cash / price);
+      if (maxAffordable < 1) return;
+      qty = Math.min(desiredQty, maxAffordable);
+    } else {
+      if (holding < 1) return;
+      qty = Math.min(desiredQty, holding);
+    }
+    if (qty < 1) return;
+
+    const total = price * qty;
+    if (side === "buy") {
+      player.cash -= total;
+      player.holdings.set(symbol, (player.holdings.get(symbol) ?? 0) + qty);
+    } else {
+      player.holdings.set(symbol, holding - qty);
+      player.cash += total;
+    }
+    this.trades.push({ userId, symbol, side, qty, price });
+    this.recalculateTotalAssets();
+
+    // DB 기록 (fire-and-forget)
+    const sb = getServiceClient();
+    void sb
+      .from("stock_game_transactions")
+      .insert({
+        session_id: this.state.sessionId,
+        round_index: this.state.round,
+        user_id: userId,
+        symbol,
+        side,
+        qty,
+        price,
+      })
+      .then(({ error }) => {
+        if (error) {
+          console.error(
+            `[baffle:${this.roomId}] bot stock_game_transactions insert:`,
+            error.message,
+          );
+        }
+      });
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -285,6 +425,10 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
       client.send("trade_rejected", { reason: "플레이어 상태 없음" });
       return;
     }
+    if (player.forfeited) {
+      client.send("trade_rejected", { reason: "이미 게임을 포기했습니다." });
+      return;
+    }
     const symState = this.state.symbols.find((s) => s.symbol === symbol);
     if (!symState) {
       client.send("trade_rejected", { reason: `종목 ${symbol} 없음` });
@@ -370,6 +514,9 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     this.roundTimer = this.clock.setTimeout(() => {
       void this.endRound(index);
     }, ROUND_SECONDS * 1000);
+
+    // 봇 거래 스케줄 (라운드별)
+    this.scheduleBotTrades(index);
   }
 
   private async endRound(index: number) {
@@ -496,10 +643,10 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     const now = new Date().toISOString();
     const players = Array.from(this.state.players.values());
     const playerCount = players.length;
+    const isPractice = isPracticeSession(this.playerOrder);
 
     // 공동 등수 산정 (총자산 내림차순, 동점은 같은 rank, 다음 rank 건너뜀)
     const sorted = [...players].sort((a, b) => b.totalAsset - a.totalAsset);
-    const scale = 1 + 0.1 * Math.max(0, playerCount - 2);
     let currentRank = 0;
     let prevAsset = Number.POSITIVE_INFINITY;
     const results = sorted.map((p, i) => {
@@ -507,9 +654,11 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
         currentRank = i + 1;
         prevAsset = p.totalAsset;
       }
-      const baseByRank =
-        currentRank === 1 ? 100 : currentRank === 2 ? 70 : currentRank === 3 ? 50 : 30;
-      const points = Math.round(baseByRank * scale);
+      const points = isPractice
+        ? 0
+        : p.forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : pointsForRank(currentRank, playerCount);
       return {
         userId: p.userId,
         nickname: p.nickname,
@@ -564,24 +713,26 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     }
 
     // 5) profiles 업데이트 (플레이어별 read-modify-write)
-    for (const r of results) {
-      const isWinner = r.rank === 1;
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.userId)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.pointsAwarded,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (isWinner ? 0 : 1),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.userId);
-      if (error) console.error(`[baffle:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of results) {
+        const isWinner = r.rank === 1;
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.userId)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.pointsAwarded,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (isWinner ? 0 : 1),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.userId);
+        if (error) console.error(`[baffle:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+      }
     }
 
     console.log(

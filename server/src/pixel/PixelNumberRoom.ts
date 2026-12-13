@@ -7,7 +7,9 @@ import {
 } from "./schema/PixelNumberState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, pointsForRank, isPracticeSession } from "../lib/tournament/scoring";
 import { generatePuzzle, verifyAnswer, type Puzzle } from "./rules/puzzle";
 
 type CreateOptions = { gameId: string };
@@ -161,9 +163,47 @@ export class PixelNumberRoom extends Room<PixelNumberState> {
     this.onMessage("buzz", (c, p) => this.handleBuzz(c, p));
     this.onMessage("submit", (c, p) => this.handleSubmit(c, p));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      console.log(`[pixel:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`);
+      client.leave();
+    });
+
+    await this.autoJoinBots();
+
     console.log(
       `[pixel:${this.roomId}] created session=${session.id} players=${playerCount} rounds=${snapshot.total_rounds}`,
     );
+  }
+
+  /** player_order 중 봇 user_id 들을 state.players 에 등록. */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const p = new PixelPlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.sessionIndex = idx;
+      p.connected = true;
+      this.state.players.set(botId, p);
+      console.log(
+        `[pixel:${this.roomId}] bot joined ${p.nickname} seat=${idx}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startRound(1);
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -363,6 +403,108 @@ export class PixelNumberRoom extends Room<PixelNumberState> {
       hidden: t.hidden,
       revealed: t.revealed,
     });
+    this.scheduleBotsForTarget(index);
+  }
+
+  /**
+   * 각 봇에게 이 target 에 대한 buzz 시도 스케줄.
+   * 1~3초 뒤 buzz 시도. 승리하면 0.5~1.5초 뒤 submit(랜덤 카드 1~4장).
+   * 사람에게 buzz 우선 기회를 주기 위해 지연이 길다.
+   */
+  private scheduleBotsForTarget(targetIdx: number) {
+    const round = this.state.currentRound;
+    this.state.players.forEach((p) => {
+      if (!isBotUserId(p.userId)) return;
+      const botId = p.userId;
+      const delay = 1000 + Math.floor(Math.random() * 2000);
+      this.clock.setTimeout(() => {
+        if (this.state.phase !== "playing") return;
+        if (this.state.currentRound !== round) return;
+        if (this.state.activeTargetIndex !== targetIdx) return;
+        if (this.state.targetPhase !== "open") return;
+        this.botTryBuzz(botId, targetIdx);
+      }, delay);
+    });
+  }
+
+  private botTryBuzz(userId: string, targetIdx: number) {
+    if (this.state.targetPhase !== "open") return;
+    if (this.state.activeTargetIndex !== targetIdx) return;
+    const t = this.state.currentTargets[targetIdx];
+    if (!t || t.resolved) return;
+    if (t.blacklist.includes(userId)) return;
+
+    // 승인 (handleBuzz 미러)
+    this.state.activeAnswererId = userId;
+    this.state.targetPhase = "answering";
+    this.armAnswerTimer();
+    this.broadcast("buzz_won", {
+      round: this.state.currentRound,
+      targetIndex: targetIdx,
+      userId,
+      deadline: this.state.answerDeadline,
+    });
+    void this.logAction(userId, "buzz", {
+      round: this.state.currentRound,
+      targetIndex: targetIdx,
+    });
+
+    // submit 스케줄
+    const submitDelay = botThinkDelay(500, 1500);
+    this.clock.setTimeout(() => {
+      if (this.state.targetPhase !== "answering") return;
+      if (this.state.activeAnswererId !== userId) return;
+      if (this.state.activeTargetIndex !== targetIdx) return;
+      this.botSubmit(userId, targetIdx);
+    }, submitDelay);
+  }
+
+  private botSubmit(userId: string, targetIdx: number) {
+    const player = this.state.players.get(userId);
+    if (!player) return;
+    const cardCount = this.state.cards.length;
+    if (cardCount === 0) return;
+    // 랜덤 1~4장 subset
+    const k = 1 + Math.floor(Math.random() * Math.min(4, cardCount));
+    const ids: number[] = [];
+    const pool = Array.from({ length: cardCount }, (_, i) => i);
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    for (let i = 0; i < k; i++) ids.push(pool[i]);
+
+    const correct = verifyAnswer(this.puzzle, this.state.currentRound - 1, targetIdx, ids);
+    const t = this.state.currentTargets[targetIdx];
+
+    void this.logAction(userId, "submit", {
+      round: this.state.currentRound,
+      targetIndex: targetIdx,
+      cards: [...new Set(ids)].sort((a, b) => a - b),
+      correct,
+    });
+
+    if (correct) {
+      const points = t.hidden ? this.state.hiddenPoints : this.state.correctPoints;
+      player.score += points;
+      player.correctCount += 1;
+      this.broadcast("answer_correct", {
+        round: this.state.currentRound,
+        targetIndex: targetIdx,
+        userId,
+        points,
+        hidden: t.hidden,
+      });
+      this.closeTargetResolved(userId);
+      return;
+    }
+
+    player.wrongCount += 1;
+    this.markBlacklistAndReopen(targetIdx, userId, "wrong");
+    // 다시 open 되면 봇들이 또 시도할 수 있도록 재스케줄
+    if (this.state.targetPhase === "open" && this.state.activeTargetIndex === targetIdx) {
+      this.scheduleBotsForTarget(targetIdx);
+    }
   }
 
   private finishRound() {
@@ -613,12 +755,15 @@ export class PixelNumberRoom extends Room<PixelNumberState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const n = this.playerOrder.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     const resultRows = rankings.map((r) => {
-      const baseByRank =
-        r.rank === 1 ? 100 : r.rank === 2 ? 70 : r.rank === 3 ? 50 : 30;
-      const points = Math.round(baseByRank * scale);
+      const player = this.state.players.get(r.userId);
+      const points = isPractice
+        ? 0
+        : player?.forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : pointsForRank(r.rank, n);
       return {
         session_id: this.state.sessionId,
         user_id: r.userId,
@@ -676,25 +821,27 @@ export class PixelNumberRoom extends Room<PixelNumberState> {
     }
 
     // 5) profiles
-    for (const r of resultRows) {
-      const isWinner = r.rank === 1;
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.user_id)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points_awarded,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (isWinner ? 0 : 1),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.user_id);
-      if (error)
-        console.error(`[pixel:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of resultRows) {
+        const isWinner = r.rank === 1;
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.user_id)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points_awarded,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (isWinner ? 0 : 1),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.user_id);
+        if (error)
+          console.error(`[pixel:${this.roomId}] profiles(${r.user_id}) update:`, error.message);
+      }
     }
 
     console.log(

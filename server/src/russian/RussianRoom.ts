@@ -3,6 +3,8 @@ import { RussianPlayerState, RussianState } from "./schema/RussianState";
 import { getServiceClient } from "../lib/supabase";
 import { verifySupabaseJwt, type VerifiedUser } from "../lib/auth";
 import { maybeAutoResolveRound } from "../lib/tournament/autoResolve";
+import { FORFEIT_PENALTY_POINTS, pointsForRank, isPracticeSession } from "../lib/tournament/scoring";
+import { botThinkDelay, isBotUserId, loadBotProfiles } from "../lib/bot";
 import { createCylinder, shuffleCylinder, swapSlots } from "./rules/cylinder";
 
 type CreateOptions = { gameId: string };
@@ -133,9 +135,58 @@ export class RussianRoom extends Room<RussianState> {
     this.onMessage("end_action", (c, p) => this.handleEndAction(c, p));
     this.onMessage("trigger", (c, p) => this.handleTrigger(c, p));
 
+    this.onMessage("forfeit", (client) => {
+      const userId = this.userIdOf(client);
+      if (!userId) return;
+      const p = this.state.players.get(userId);
+      if (!p || p.forfeited) return;
+      p.forfeited = true;
+      p.connected = false;
+      // 중도 포기자는 라운드/트리거 대상에서 제외되도록 alive=false 처리.
+      if (p.alive) {
+        p.alive = false;
+        p.eliminatedRound = this.state.roundIndex;
+        this.state.eliminatedCount += 1;
+      }
+      console.log(`[russian:${this.roomId}] forfeit ${p.nickname}(${userId.slice(0, 8)})`);
+      client.leave();
+    });
+
+    await this.autoJoinBots();
+
     console.log(
       `[russian:${this.roomId}] created session=${session.id} players=${playerCount} slots=${snapshot.cylinder_slots} bullets=${snapshot.bullet_count}`,
     );
+  }
+
+  /**
+   * player_order 중 봇 user_id 를 state.players 에 등록.
+   * 봇은 Colyseus client 없이 "접속됨"으로 둠. 사람 전원 접속 시 startRound 트리거.
+   */
+  private async autoJoinBots() {
+    const botIds = this.playerOrder.filter((uid) => isBotUserId(uid));
+    if (botIds.length === 0) return;
+    const profiles = await loadBotProfiles(botIds);
+    for (const botId of botIds) {
+      const idx = this.playerOrder.indexOf(botId);
+      const profile = profiles.find((pr) => pr.id === botId);
+      const p = new RussianPlayerState();
+      p.userId = botId;
+      p.nickname = profile?.username ?? `AI #${idx + 1}`;
+      p.avatarUrl = profile?.avatar_url ?? "🤖";
+      p.sessionIndex = idx;
+      p.connected = true;
+      p.credits = this.state.startingCredits;
+      p.alive = true;
+      this.state.players.set(botId, p);
+      console.log(
+        `[russian:${this.roomId}] bot joined ${p.nickname} seat=${idx}`,
+      );
+    }
+    if (!this.started && this.state.players.size === this.playerOrder.length) {
+      this.started = true;
+      this.startRound(0);
+    }
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
@@ -258,6 +309,7 @@ export class RussianRoom extends Room<RussianState> {
     this.state.phase = "action";
     this.armActionTimer();
     this.broadcastTurn();
+    this.scheduleBotIfTurn();
   }
 
   private startTriggerPhase() {
@@ -265,6 +317,97 @@ export class RussianRoom extends Room<RussianState> {
     this.state.phase = "trigger";
     this.armTriggerTimer();
     this.broadcastTurn();
+    this.scheduleBotIfTurn();
+  }
+
+  /**
+   * 봇 heuristic (러시안):
+   *   - action 단계: 60% end_action 즉시. 아니면 가능하면 investigate(비용 낮음), 그 다음 턴 종료.
+   *                 최대 2회 액션 후 반드시 end_action.
+   *   - trigger 단계: credits < 5 면 자기 자신 쏴서 안전(미스 확률↑), 아니면 랜덤 생존자 지목.
+   */
+  private scheduleBotIfTurn() {
+    if (this.state.phase !== "action" && this.state.phase !== "trigger") return;
+    const uid = this.playerOrder[this.state.currentPlayerIndex];
+    if (!uid || !isBotUserId(uid)) return;
+    const phaseSnapshot = this.state.phase;
+    const roundSnapshot = this.state.roundIndex;
+    const indexSnapshot = this.state.currentPlayerIndex;
+    this.clock.setTimeout(() => {
+      if (
+        this.state.phase !== phaseSnapshot ||
+        this.state.roundIndex !== roundSnapshot ||
+        this.state.currentPlayerIndex !== indexSnapshot
+      ) {
+        return;
+      }
+      if (this.state.phase === "action") this.botAct(uid, 0);
+      else if (this.state.phase === "trigger") this.botTrigger(uid);
+    }, botThinkDelay(1200, 2500));
+  }
+
+  private botAct(uid: string, actionCount: number) {
+    if (this.state.phase !== "action") return;
+    const player = this.state.players.get(uid);
+    if (!player || !player.alive) return;
+    if (player.sessionIndex !== this.state.currentPlayerIndex) return;
+
+    // 2회 이상 액션했거나, 60% 확률로 즉시 end_action
+    if (actionCount >= 2 || Math.random() < 0.6) {
+      this.startTriggerPhase();
+      return;
+    }
+
+    if (player.credits >= this.state.investigationCost) {
+      // 랜덤 슬롯 조사 (서버 전용, 결과는 봇이 활용하지 않음)
+      const slot = Math.floor(Math.random() * this.state.cylinderSlots);
+      player.credits -= this.state.investigationCost;
+      player.investigationsMade += 1;
+      const hit = this.cylinder[slot];
+      void this.logAction(player.userId, "investigate", {
+        slot,
+        cost: this.state.investigationCost,
+      });
+      void this.persistPrivateInfo(player.userId, slot, hit);
+      this.broadcast("action_result", {
+        userId: player.userId,
+        kind: "investigate",
+        slot,
+        creditsAfter: player.credits,
+      });
+      // 다음 액션 결정
+      this.clock.setTimeout(() => {
+        if (this.state.phase !== "action") return;
+        if (this.state.currentPlayerIndex !== player.sessionIndex) return;
+        this.botAct(uid, actionCount + 1);
+      }, botThinkDelay(900, 1600));
+      return;
+    }
+
+    // 비용 부족 → 턴 종료
+    this.startTriggerPhase();
+  }
+
+  private botTrigger(uid: string) {
+    if (this.state.phase !== "trigger") return;
+    const shooter = this.state.players.get(uid);
+    if (!shooter || !shooter.alive) return;
+    if (shooter.sessionIndex !== this.state.currentPlayerIndex) return;
+
+    let target: RussianPlayerState | null = null;
+    if (shooter.credits < 5) {
+      // 자기 자신 (생존 동정)
+      target = shooter;
+    } else {
+      const others: RussianPlayerState[] = [];
+      this.state.players.forEach((p) => {
+        if (p.alive && p.userId !== uid) others.push(p);
+      });
+      if (others.length === 0) target = shooter;
+      else target = others[Math.floor(Math.random() * others.length)];
+    }
+
+    this.applyTrigger(shooter, target, true);
   }
 
   private finishTurn() {
@@ -661,7 +804,7 @@ export class RussianRoom extends Room<RussianState> {
       return b.eliminatedRound - a.eliminatedRound;
     });
     const n = this.playerOrder.length;
-    const scale = 1 + 0.1 * Math.max(0, n - 2);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     let currentRank = 0;
     let prevAlive = true;
@@ -675,9 +818,11 @@ export class RussianRoom extends Room<RussianState> {
         prevCredits = p.credits;
         prevEliminated = p.eliminatedRound;
       }
-      const base =
-        currentRank === 1 ? 100 : currentRank === 2 ? 70 : currentRank === 3 ? 50 : 30;
-      const points = Math.round(base * scale);
+      const points = isPractice
+        ? 0
+        : p.forfeited
+          ? FORFEIT_PENALTY_POINTS
+          : pointsForRank(currentRank, n);
       return {
         userId: p.userId,
         nickname: p.nickname,
@@ -726,6 +871,7 @@ export class RussianRoom extends Room<RussianState> {
     const sb = getServiceClient();
     const now = new Date().toISOString();
     const winner = rankings.find((r) => r.rank === 1);
+    const isPractice = isPracticeSession(this.playerOrder);
 
     {
       const { error } = await sb
@@ -771,24 +917,26 @@ export class RussianRoom extends Room<RussianState> {
       if (error) console.error(`[russian:${this.roomId}] rooms update:`, error.message);
     }
 
-    for (const r of rankings) {
-      const isWinner = r.rank === 1;
-      const { data: prof } = await sb
-        .from("profiles")
-        .select("total_points, wins, losses, games_played")
-        .eq("id", r.userId)
-        .maybeSingle();
-      if (!prof) continue;
-      const { error } = await sb
-        .from("profiles")
-        .update({
-          total_points: prof.total_points + r.points,
-          wins: prof.wins + (isWinner ? 1 : 0),
-          losses: prof.losses + (isWinner ? 0 : 1),
-          games_played: prof.games_played + 1,
-        })
-        .eq("id", r.userId);
-      if (error) console.error(`[russian:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+    if (!isPractice) {
+      for (const r of rankings) {
+        const isWinner = r.rank === 1;
+        const { data: prof } = await sb
+          .from("profiles")
+          .select("total_points, wins, losses, games_played")
+          .eq("id", r.userId)
+          .maybeSingle();
+        if (!prof) continue;
+        const { error } = await sb
+          .from("profiles")
+          .update({
+            total_points: prof.total_points + r.points,
+            wins: prof.wins + (isWinner ? 1 : 0),
+            losses: prof.losses + (isWinner ? 0 : 1),
+            games_played: prof.games_played + 1,
+          })
+          .eq("id", r.userId);
+        if (error) console.error(`[russian:${this.roomId}] profiles(${r.userId}) update:`, error.message);
+      }
     }
 
     return rankings.map((r) => ({ userId: r.userId, pointsAwarded: r.points }));
