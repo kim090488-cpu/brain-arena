@@ -6,6 +6,7 @@ export class SniperPlayerState extends Schema {
   @type("string") avatarUrl = "";
   @type("uint8") sessionIndex = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
 
   /** 현재 보유 칩. 세션 전체에 걸쳐 변동. */
   @type("int32") chips = 0;

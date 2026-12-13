@@ -78,8 +78,18 @@ export function ResultModal({ rankings, templates, pointsAwarded, currentUserId 
                     <span className="font-mono text-zinc-100">
                       {r.totalAsset.toLocaleString()}원
                     </span>
-                    <span className="min-w-14 text-right text-amber-300">
-                      {pts != null ? `+${pts} pts` : "— pts"}
+                    <span
+                      className={`min-w-14 text-right ${
+                        pts == null
+                          ? "text-zinc-500"
+                          : pts > 0
+                            ? "text-amber-300"
+                            : pts < 0
+                              ? "text-rose-400"
+                              : "text-zinc-400"
+                      }`}
+                    >
+                      {pts != null ? `${pts > 0 ? "+" : ""}${pts} pts` : "— pts"}
                     </span>
                   </div>
                 </li>
@@ -89,7 +99,9 @@ export function ResultModal({ rankings, templates, pointsAwarded, currentUserId 
           {me && (
             <p className="mt-3 rounded-md bg-white/5 px-3 py-2 text-xs text-zinc-300">
               나: {me.rank}위 · {me.totalAsset.toLocaleString()}원
-              {pointsMap.has(me.userId) ? ` · +${pointsMap.get(me.userId)} 포인트 적립` : ""}
+              {pointsMap.has(me.userId)
+                ? ` · ${(pointsMap.get(me.userId) ?? 0) > 0 ? "+" : ""}${pointsMap.get(me.userId)} 포인트 ${(pointsMap.get(me.userId) ?? 0) >= 0 ? "적립" : "차감"}`
+                : ""}
             </p>
           )}
         </section>

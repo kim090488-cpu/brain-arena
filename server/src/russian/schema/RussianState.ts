@@ -6,6 +6,7 @@ export class RussianPlayerState extends Schema {
   @type("string") avatarUrl = "";
   @type("uint8") sessionIndex = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   @type("int32") credits = 0;
   @type("boolean") alive = true;
   /** 탈락한 라운드 인덱스. 생존 시 -1. 탈락 역순 등수 결정에 사용. */

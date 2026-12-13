@@ -18,7 +18,7 @@ type RoomRow = {
   host_id: string;
   game_type: string;
   host: { username: string } | null;
-  players_count: { count: number }[];
+  members: { user_id: string }[];
 };
 
 type QuickMatchable =
@@ -74,7 +74,7 @@ export default async function LobbyPage(props: { searchParams: SearchParams }) {
     .select(
       `id, code, name, max_players, created_at, host_id, game_type,
        host:profiles!rooms_host_id_fkey(username),
-       players_count:room_players(count)`,
+       members:room_players(user_id)`,
     )
     .eq("status", "waiting")
     .order("created_at", { ascending: false })
@@ -83,7 +83,10 @@ export default async function LobbyPage(props: { searchParams: SearchParams }) {
     query = query.eq("game_type", filter);
   }
   const { data: rawRooms } = await query;
-  const rooms = (rawRooms as unknown as RoomRow[] | null) ?? [];
+  // 방장(host_id)이 room_players 에 없는 방은 "좀비 방" → 목록에서 제외.
+  const rooms = ((rawRooms as unknown as RoomRow[] | null) ?? []).filter((r) =>
+    r.members.some((m) => m.user_id === r.host_id),
+  );
 
   const filterLabel = filter !== "all" ? GAME_LABEL[filter]?.label ?? filter : null;
 
@@ -180,7 +183,7 @@ export default async function LobbyPage(props: { searchParams: SearchParams }) {
       ) : (
         <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {rooms.map((room) => {
-            const current = room.players_count?.[0]?.count ?? 0;
+            const current = room.members?.length ?? 0;
             const full = current >= room.max_players;
             const game = GAME_LABEL[room.game_type] ?? {
               label: room.game_type,

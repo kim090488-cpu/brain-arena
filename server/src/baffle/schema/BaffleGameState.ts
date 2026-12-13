@@ -18,6 +18,9 @@ export class BafflePlayerState extends Schema {
   @type({ map: "int32" }) holdings = new MapSchema<number>();
   @type("int32") totalAsset = 0;
   @type("uint8") rank = 0;
+
+  /** 중도 포기 플래그. true 면 거래 거부 + 종료 시 pointsAwarded = FORFEIT_PENALTY_POINTS. */
+  @type("boolean") forfeited = false;
 }
 
 /**

@@ -11,6 +11,7 @@ export class CubeCountPlayerState extends Schema {
   @type("string") avatarUrl = "";
   @type("uint8") sessionIndex = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   @type("uint16") score = 0;
   @type("float64") lockUntil = 0;
 }

@@ -107,8 +107,13 @@ export function ResultModal({
                   </div>
                   <div className="text-[11px] text-zinc-500">영역 점수</div>
                   {pts !== undefined && (
-                    <div className="mt-1 text-xs font-semibold text-amber-300">
-                      +{pts} 포인트
+                    <div
+                      className={`mt-1 text-xs font-semibold ${
+                        pts > 0 ? "text-amber-300" : pts < 0 ? "text-rose-400" : "text-zinc-400"
+                      }`}
+                    >
+                      {pts > 0 ? "+" : ""}
+                      {pts} 포인트
                     </div>
                   )}
                 </div>

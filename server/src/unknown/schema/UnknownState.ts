@@ -25,6 +25,7 @@ export class UnknownPlayerState extends Schema {
   @type("uint8") exileCount = 0;
   @type("boolean") penaltyApplied = false;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   @type("boolean") finished = false;                        // 골인 여부
   @type("uint16") finishedAtTurn = 0;                       // 몇 번째 턴에 골인
   @type("uint8") rank = 0;                                  // 종료 시 세팅

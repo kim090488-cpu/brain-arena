@@ -20,6 +20,7 @@ export class ArcheryPlayerState extends Schema {
   /** 팀 내 인덱스 (1v1은 항상 0, 2v2는 0 or 1) */
   @type("uint8") teamIndex = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   /** 이번 라운드에 제출해야 할 카드 수 (1v1=2, 2v2=1). */
   @type("uint8") needCardCount = 2;
   /** 이번 라운드에 선택 완료한 카드 수. phase!=card_select 에서는 0으로 리셋. */

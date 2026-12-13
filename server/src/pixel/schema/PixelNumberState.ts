@@ -16,6 +16,7 @@ export class PixelPlayerState extends Schema {
   @type("string") avatarUrl = "";
   @type("uint8") sessionIndex = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   @type("uint16") score = 0;
   @type("uint16") correctCount = 0;
   @type("uint16") wrongCount = 0;

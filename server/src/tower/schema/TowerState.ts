@@ -26,6 +26,7 @@ export class TowerPlayerState extends Schema {
   @type("uint8") turnOrder = 0;
   @type("int32") score = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   /** 이번 라운드에서 bidding 을 pass 했는지. */
   @type("boolean") passedThisRound = false;
   /** 이번 라운드에서 현재 선언한 최소값. 0 이면 미선언. */

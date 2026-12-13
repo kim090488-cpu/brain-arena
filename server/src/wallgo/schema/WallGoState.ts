@@ -10,6 +10,7 @@ export class WallGoPlayerState extends Schema {
   @type("string") avatarUrl = "";
   @type("uint8") sessionIndex = 0;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   @type("uint16") wallsPlaced = 0;
   @type("uint16") score = 0;
 }

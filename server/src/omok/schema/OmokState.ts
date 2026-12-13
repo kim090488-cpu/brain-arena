@@ -43,6 +43,7 @@ export class OmokPlayerState extends Schema {
   /** 이번 라운드 submittedBid 여부. */
   @type("boolean") hasSubmitted = false;
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   /** 종료 시 세팅. 1 = 1위. */
   @type("uint8") rank = 0;
   /** 종료 시 세팅. 완성한 5목 수. */

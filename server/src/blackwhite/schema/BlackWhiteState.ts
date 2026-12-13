@@ -18,6 +18,7 @@ export class BlackWhitePlayerState extends Schema {
   /** 'a' | 'b' (게임 내 고유 식별자). */
   @type("string") side: "a" | "b" | string = "a";
   @type("boolean") connected = true;
+  @type("boolean") forfeited = false;
   @type("uint8") score = 0;
   @type("uint8") usedCount = 0;
   @type("uint8") blackLeft = 5;
