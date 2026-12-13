@@ -224,9 +224,58 @@ export class WallGoGameRoom extends Room<WallGoState> {
       const did = this.autoMoveRandom();
       if (!did) this.state.movedThisTurn = true;
     }
-    this.autoWallRandom();
+    this.botPickAndPlaceWall();
     this.advancePlayTurn();
     this.scheduleBotIfTurn();
+  }
+
+  /**
+   * 봇 전용 벽 설치. 자기 말 주변 4방향 경계를 우선 후보로 삼아 영역 보호.
+   * 유효 후보가 없으면 폴백으로 보드 전체 랜덤.
+   */
+  private botPickAndPlaceWall() {
+    const idx = this.state.currentPlayerIndex;
+    const size = this.state.boardSize;
+    const myPieces = this.state.pieces.filter(
+      (p) => p.playerIndex === idx && p.r >= 0 && p.c >= 0,
+    );
+
+    const candidates: Array<{ orient: Orient; r: number; c: number }> = [];
+    for (const piece of myPieces) {
+      const { r, c } = piece;
+      // 셀 (r,c) 를 둘러싼 4개 경계 벽 좌표
+      if (r > 0) candidates.push({ orient: "h", r: r - 1, c });               // 위
+      if (r < size - 1) candidates.push({ orient: "h", r, c });               // 아래
+      if (c > 0) candidates.push({ orient: "v", r, c: c - 1 });               // 왼쪽
+      if (c < size - 1) candidates.push({ orient: "v", r, c });               // 오른쪽
+    }
+
+    // 유효한 벽만 남기고 중복 제거
+    const seen = new Set<string>();
+    const valid: Array<{ orient: Orient; r: number; c: number }> = [];
+    for (const w of candidates) {
+      const key = `${w.orient}:${w.r}:${w.c}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!canPlaceWall(size, this.wallsSet, w.orient, w.r, w.c)) continue;
+      valid.push(w);
+    }
+
+    const picked =
+      valid.length > 0
+        ? valid[Math.floor(Math.random() * valid.length)]
+        : pickRandomWall(size, this.wallsSet);
+    if (!picked) return;
+
+    this.placeWall(picked.orient, picked.r, picked.c, idx);
+    const player = this.state.players.get(this.playerOrder[idx]);
+    if (player) player.wallsPlaced += 1;
+    const userId = this.playerOrder[idx];
+    void this.logMove(userId, "wall", {
+      orient: picked.orient,
+      r: picked.r,
+      c: picked.c,
+    });
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {
