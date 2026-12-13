@@ -3,9 +3,12 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
 import { type RuleTemplate } from "./HintPanel";
 import { StockCard, type RoundTradeStats } from "./StockCard";
 import { ResultModal, type RankingEntry } from "./ResultModal";
+import { ForfeitButton } from "./ForfeitButton";
+import { GameHeader, GAME_THEME } from "./GameHeader";
 
 /**
  * Phase 3-b 뼈대.
@@ -109,31 +112,19 @@ export function GameClient({
 
     (async () => {
       try {
-        let room: Room | null = null;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          try {
-            room = await client.joinOrCreate("game", {
-              gameId,
-              token: accessToken,
-            });
-            break;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            // 서버가 중복 Room을 감지하고 폐기한 경우 → 잠깐 뒤 재시도하면 기존 Room에 join됨
-            if (msg.includes("duplicate_room_for_session") && attempt < 3) {
-              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-              continue;
-            }
-            throw e;
-          }
-        }
-        if (!room) throw new Error("joinOrCreate failed after retries");
+        const room: Room = await joinOrReconnect(client, gameId, "game", {
+          gameId,
+          token: accessToken,
+        });
         if (cancelled) {
-          room.leave(true);
+          room.leave();
           return;
         }
         roomRef.current = room;
         setStatus("connected");
+
+        // 재접속 시 onJoin 이 재호출되지 않아 rule_templates 를 못 받으므로 명시 요청.
+        room.send("request_rule_templates");
 
         const syncView = () => {
           const s = room.state as unknown as {
@@ -255,6 +246,7 @@ export function GameClient({
             pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
           }) => {
             pushLog("게임 종료", "event");
+            clearReconnectionToken(gameId);
             if (msg.rankings) {
               setFinalResult({
                 rankings: msg.rankings,
@@ -305,7 +297,7 @@ export function GameClient({
       cancelled = true;
       const room = roomRef.current;
       roomRef.current = null;
-      if (room) room.leave(true);
+      if (room) room.leave();
     };
   }, [gameId, accessToken, colyseusUrl, alreadyEnded]);
 
@@ -316,27 +308,27 @@ export function GameClient({
 
   return (
     <div className="mx-auto w-full max-w-6xl flex-1 px-6 py-6">
-      <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">배틀주식게임</h1>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              {gameId.slice(0, 8)}
-            </span>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              room {roomId.slice(0, 8)}
-            </span>
-          </div>
-          {state && (
-            <p className="mt-1 text-sm text-zinc-400">
+      <GameHeader
+        gameType="baffle_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
               Round <span className="font-mono text-zinc-200">{state.round}</span> / {state.maxRound}
               {" · phase "}
               <span className="font-mono text-zinc-200">{state.phase}</span>
-            </p>
-          )}
-        </div>
-        <ConnectionBadge status={status} />
-      </header>
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnectionBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-6 text-sm text-zinc-400">
@@ -384,15 +376,17 @@ export function GameClient({
               priceHistory={priceHistory}
               latestStats={latestStats}
             />
-            <TradePanel
-              symbols={state.symbols}
-              me={me ?? null}
-              disabled={state.phase !== "trading"}
-              onSubmit={(payload) => roomRef.current?.send("trade", payload)}
-            />
           </section>
 
           <aside className="space-y-4">
+            <div className="lg:sticky lg:top-4">
+              <TradePanel
+                symbols={state.symbols}
+                me={me ?? null}
+                disabled={state.phase !== "trading"}
+                onSubmit={(payload) => roomRef.current?.send("trade", payload)}
+              />
+            </div>
             <MyPanel me={me ?? null} />
             <MyHoldings me={me ?? null} symbols={state.symbols} />
             <PlayerList players={state.players} currentUserId={currentUserId} />
@@ -499,10 +493,16 @@ function TradePanel({
   const canBuy = !disabled && qty >= 1 && total <= cash;
   const canSell = !disabled && qty >= 1 && holding >= qty;
 
+  const maxBuyQty = price > 0 ? Math.floor(cash / price) : 0;
+  const buyByCashPct = (pct: number) =>
+    price > 0 ? Math.max(1, Math.floor((cash * pct) / 100 / price)) : 1;
+  const sellByHoldingPct = (pct: number) =>
+    pct >= 100 ? holding : Math.max(1, Math.floor((holding * pct) / 100));
+
   return (
     <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-4">
       <h2 className="mb-3 text-xs uppercase tracking-widest text-zinc-400">거래</h2>
-      <div className="flex flex-wrap items-end gap-3">
+      <div className="flex flex-col gap-3">
         <label className="flex flex-col text-xs text-zinc-400">
           <span className="mb-1">종목</span>
           <select
@@ -513,7 +513,7 @@ function TradePanel({
           >
             {symbols.map((s) => (
               <option key={s.symbol} value={s.symbol}>
-                {s.symbol} ({s.price}원)
+                {s.symbol} ({s.price.toLocaleString()}원)
               </option>
             ))}
           </select>
@@ -528,21 +528,62 @@ function TradePanel({
             value={qty}
             onChange={(e) => setQty(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
             disabled={disabled}
-            className="w-24 rounded-md border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm text-zinc-100"
+            className="w-full rounded-md border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm text-zinc-100"
           />
         </label>
 
-        <div className="flex-1 min-w-32 text-xs text-zinc-500">
-          <div>합계: <span className="font-mono text-zinc-200">{total.toLocaleString()}원</span></div>
-          <div>현재 보유: <span className="font-mono text-zinc-200">{holding}주</span></div>
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-1">
+            <span className="w-10 text-[10px] font-semibold text-red-300">매수</span>
+            {[20, 50, 100].map((pct) => (
+              <button
+                key={pct}
+                type="button"
+                onClick={() => setQty(buyByCashPct(pct))}
+                disabled={disabled || maxBuyQty < 1}
+                className="flex-1 rounded border border-red-500/30 bg-red-500/10 px-1 py-1 text-[11px] text-red-200 hover:bg-red-500/20 disabled:opacity-40"
+              >
+                {pct}%
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="w-10 text-[10px] font-semibold text-blue-300">매도</span>
+            {[20, 50, 100].map((pct) => (
+              <button
+                key={pct}
+                type="button"
+                onClick={() => setQty(sellByHoldingPct(pct))}
+                disabled={disabled || holding < 1}
+                className="flex-1 rounded border border-blue-500/30 bg-blue-500/10 px-1 py-1 text-[11px] text-blue-200 hover:bg-blue-500/20 disabled:opacity-40"
+              >
+                {pct === 100 ? "전량" : `${pct}%`}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="flex gap-2">
+        <dl className="space-y-0.5 rounded-md border border-white/5 bg-black/20 px-2 py-1.5 text-[11px]">
+          <div className="flex justify-between">
+            <dt className="text-zinc-400">합계</dt>
+            <dd className="font-mono text-zinc-100">{total.toLocaleString()}원</dd>
+          </div>
+          <div className="flex justify-between">
+            <dt className="text-zinc-400">보유</dt>
+            <dd className="font-mono text-zinc-200">{holding}주</dd>
+          </div>
+          <div className="flex justify-between">
+            <dt className="text-zinc-400">현금</dt>
+            <dd className="font-mono text-zinc-200">{cash.toLocaleString()}원</dd>
+          </div>
+        </dl>
+
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             onClick={() => onSubmit({ symbol, side: "buy", qty })}
             disabled={!canBuy}
-            className={`rounded-md px-4 py-1.5 text-sm font-semibold transition ${
+            className={`rounded-md py-2 text-sm font-semibold transition ${
               canBuy
                 ? "bg-red-500/80 text-white hover:bg-red-500"
                 : "cursor-not-allowed bg-white/5 text-zinc-500"
@@ -554,7 +595,7 @@ function TradePanel({
             type="button"
             onClick={() => onSubmit({ symbol, side: "sell", qty })}
             disabled={!canSell}
-            className={`rounded-md px-4 py-1.5 text-sm font-semibold transition ${
+            className={`rounded-md py-2 text-sm font-semibold transition ${
               canSell
                 ? "bg-blue-500/80 text-white hover:bg-blue-500"
                 : "cursor-not-allowed bg-white/5 text-zinc-500"

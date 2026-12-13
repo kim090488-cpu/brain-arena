@@ -96,28 +96,59 @@ export function BetPanel({
           올인
         </button>
       </div>
-      <div className="mt-2 flex items-center gap-2">
+      <div className="mt-2 flex flex-wrap items-center gap-2">
         <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
           레이즈
           <input
             type="number"
+            inputMode="numeric"
             min={minRaise}
             max={maxRaiseDelta}
-            step={minRaise}
+            step={1}
             value={raise}
             disabled={!canRaise}
             onChange={(e) => {
-              const v = Math.max(minRaise, Math.min(maxRaiseDelta, Math.floor(Number(e.target.value) || 0)));
-              setRaise(v);
+              // 타이핑 중엔 clamp 하지 않고 숫자만 받음 (51, 55 같은 임의 값 허용).
+              const raw = Math.floor(Number(e.target.value) || 0);
+              setRaise(Math.max(0, Math.min(maxRaiseDelta, raw)));
             }}
-            className="w-20 rounded border border-white/10 bg-black/40 px-2 py-1 font-mono text-sm text-zinc-100 disabled:opacity-50"
+            onBlur={() => {
+              // 포커스 벗어날 때만 minRaise 미만이면 올려줌.
+              setRaise((v) => Math.max(minRaise, Math.min(maxRaiseDelta, v)));
+            }}
+            className="w-24 rounded border border-white/10 bg-black/40 px-2 py-1 font-mono text-sm text-zinc-100 disabled:opacity-50"
           />
         </label>
+        {/* 빠른 설정 버튼 */}
+        <div className="flex gap-1">
+          {[minRaise, minRaise * 2, Math.floor(maxRaiseDelta / 2), maxRaiseDelta].map((v, i) => {
+            const label =
+              i === 0
+                ? `MIN`
+                : i === 3
+                  ? `MAX`
+                  : i === 2
+                    ? `½`
+                    : `×2`;
+            const valid = v >= minRaise && v <= maxRaiseDelta;
+            return (
+              <button
+                key={`qr-${i}-${v}`}
+                type="button"
+                onClick={() => setRaise(v)}
+                disabled={!canRaise || !valid}
+                className="rounded border border-white/10 bg-white/5 px-1.5 py-1 text-[10px] text-zinc-300 hover:bg-white/10 disabled:opacity-40"
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
         <button
           type="button"
           disabled={!canRaise || raise < minRaise || raise > maxRaiseDelta}
           onClick={() => onAction({ kind: "raise", amount: raise })}
-          className={`rounded-md px-3 py-1.5 text-sm font-semibold transition ${
+          className={`ml-auto rounded-md px-3 py-1.5 text-sm font-semibold transition ${
             canRaise && raise >= minRaise && raise <= maxRaiseDelta
               ? "bg-amber-500 text-black hover:bg-amber-400"
               : "cursor-not-allowed bg-white/5 text-zinc-500"
@@ -126,6 +157,9 @@ export function BetPanel({
           레이즈 +{raise}
         </button>
       </div>
+      <p className="mt-1 text-[10px] text-zinc-500">
+        최소 {minRaise} · 최대 {maxRaiseDelta} · 1 단위로 자유 입력
+      </p>
     </div>
   );
 }

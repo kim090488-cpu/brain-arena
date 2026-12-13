@@ -3,8 +3,11 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
 import { Board, type BoardMode, type PieceView, type RegionView, type WallView } from "./Board";
 import { ResultModal, type RankingEntry } from "./ResultModal";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 import {
   cellKey,
   canPlaceWall,
@@ -105,23 +108,12 @@ export function WallGoClient({
 
     (async () => {
       try {
-        let room: Room | null = null;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          try {
-            room = await client.joinOrCreate("wallgo", { gameId, token: accessToken });
-            break;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (msg.includes("duplicate_room_for_session") && attempt < 3) {
-              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-              continue;
-            }
-            throw e;
-          }
-        }
-        if (!room) throw new Error("joinOrCreate failed after retries");
+        const room: Room = await joinOrReconnect(client, gameId, "wallgo", {
+          gameId,
+          token: accessToken,
+        });
         if (cancelled) {
-          room.leave(true);
+          room.leave();
           return;
         }
         roomRef.current = room;
@@ -220,6 +212,7 @@ export function WallGoClient({
             pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
           }) => {
             pushLog("게임 종료", "event");
+            clearReconnectionToken(gameId);
             setEndedAtMs(Date.now());
             setFinalResult({
               rankings: msg.rankings,
@@ -250,7 +243,7 @@ export function WallGoClient({
       cancelled = true;
       const room = roomRef.current;
       roomRef.current = null;
-      if (room) room.leave(true);
+      if (room) room.leave();
     };
   }, [gameId, accessToken, colyseusUrl, alreadyEnded]);
 
@@ -345,37 +338,39 @@ export function WallGoClient({
 
   return (
     <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
-      <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">벽바둑</h1>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              {gameId.slice(0, 8)}
-            </span>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              room {roomId.slice(0, 8)}
-            </span>
-          </div>
-          {state && (
-            <p className="mt-1 text-sm text-zinc-400">
-              phase <span className="font-mono text-zinc-200">{state.phase}</span>
+      <GameHeader
+        gameType="wallgo_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
+              <span className="uppercase tracking-widest">{state.phase}</span>
               {state.phase === "playing" && (
                 <>
-                  {" · "}turn <span className="font-mono text-zinc-200">{state.turnIndex + 1}</span>
+                  {" · "}
+                  <span className="text-zinc-300">턴 {state.turnIndex + 1}</span>
                 </>
               )}
               {state.phase === "setup" && (
                 <>
-                  {" · "}배치 <span className="font-mono text-zinc-200">
-                    {state.setupIndex + 1}/{state.expectedPlayers * state.piecesPerPlayer}
+                  {" · "}
+                  <span className="text-zinc-300">
+                    배치 {state.setupIndex + 1}/{state.expectedPlayers * state.piecesPerPlayer}
                   </span>
                 </>
               )}
-            </p>
-          )}
-        </div>
-        <ConnectionBadge status={status} />
-      </header>
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnectionBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-6 text-sm text-zinc-400">
@@ -400,36 +395,78 @@ export function WallGoClient({
         <div className="grid gap-5 lg:grid-cols-[1fr_320px]">
           <section className="space-y-4">
             {state.phase !== "ended" && (
-              <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-4">
-                <div className="flex items-center justify-between text-xs text-zinc-400">
-                  <div className="flex items-center gap-2">
+              <div
+                className="relative overflow-hidden rounded-2xl border border-white/10 p-4 shadow-xl shadow-black/40"
+                style={{
+                  background:
+                    "linear-gradient(180deg, rgba(24,24,32,0.9), rgba(12,12,18,0.95))",
+                }}
+              >
+                {/* 현재 플레이어 색의 미묘한 accent glow */}
+                {currentColor && (
+                  <div
+                    className="pointer-events-none absolute -top-10 -left-10 h-32 w-32 rounded-full opacity-30 blur-3xl"
+                    style={{ backgroundColor: currentColor.piece }}
+                  />
+                )}
+                <div className="relative flex items-center justify-between gap-3 text-sm">
+                  <div className="flex min-w-0 items-center gap-3">
                     {currentPlayer && (
                       <>
                         <span
-                          className="h-3 w-3 rounded-full"
-                          style={{ backgroundColor: currentColor?.piece ?? "#9ca3af" }}
+                          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full shadow-lg ring-2"
+                          style={{
+                            backgroundColor: currentColor?.piece ?? "#9ca3af",
+                            boxShadow: `0 0 18px ${(currentColor?.piece ?? "#9ca3af")}55`,
+                            borderColor: "#00000055",
+                            ["--tw-ring-color" as string]: (currentColor?.piece ?? "#9ca3af") + "66",
+                          }}
                         />
-                        <span className="font-medium text-zinc-200">
-                          {currentPlayer.nickname}
-                        </span>
-                        <span className="text-zinc-500">
-                          {isMyTurn
-                            ? state.phase === "setup"
-                              ? "— 당신이 말을 놓을 차례"
-                              : !state.movedThisTurn
-                                ? "— 이동할 차례"
-                                : "— 벽을 세울 차례"
-                            : "의 차례"}
-                        </span>
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-zinc-50">
+                            {currentPlayer.nickname}
+                            {isMyTurn && (
+                              <span className="ml-2 rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 ring-1 ring-cyan-400/30">
+                                나
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-xs text-zinc-400">
+                            {isMyTurn
+                              ? state.phase === "setup"
+                                ? "말을 놓을 차례입니다"
+                                : !state.movedThisTurn
+                                  ? "이동할 말을 선택하세요"
+                                  : "벽을 세울 차례입니다"
+                              : "상대 턴 대기 중"}
+                          </div>
+                        </div>
                       </>
                     )}
                   </div>
-                  <span className="font-mono">{(timeLeftMs / 1000).toFixed(1)}s</span>
+                  <div className="shrink-0 text-right">
+                    <div
+                      className={`font-mono text-2xl font-semibold tabular-nums ${
+                        timePct > 40
+                          ? "text-zinc-100"
+                          : timePct > 15
+                            ? "text-amber-300"
+                            : "text-red-400"
+                      }`}
+                    >
+                      {(timeLeftMs / 1000).toFixed(1)}
+                    </div>
+                    <div className="text-[10px] uppercase tracking-widest text-zinc-500">초 남음</div>
+                  </div>
                 </div>
-                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/5">
+                <div className="relative mt-3 h-1.5 overflow-hidden rounded-full bg-black/30 ring-1 ring-white/5">
                   <div
                     className={`h-full transition-all duration-200 ${
-                      timePct > 40 ? "bg-cyan-500" : timePct > 15 ? "bg-amber-400" : "bg-red-500"
+                      timePct > 40
+                        ? "bg-gradient-to-r from-cyan-500 to-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.55)]"
+                        : timePct > 15
+                          ? "bg-gradient-to-r from-amber-500 to-amber-300 shadow-[0_0_10px_rgba(251,191,36,0.55)]"
+                          : "bg-gradient-to-r from-red-600 to-red-400 shadow-[0_0_10px_rgba(248,113,113,0.6)]"
                     }`}
                     style={{ width: `${timePct}%` }}
                   />
@@ -558,42 +595,75 @@ function PlayerPanel({
   phase: string;
 }) {
   return (
-    <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-4">
-      <h2 className="mb-2 text-xs uppercase tracking-widest text-zinc-400">플레이어</h2>
-      <ol className="space-y-1.5">
+    <div className="rounded-2xl border border-white/10 bg-gradient-to-b from-zinc-900/80 to-zinc-950/70 p-4 shadow-xl shadow-black/30">
+      <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-[0.2em] text-zinc-500">
+        플레이어
+      </h2>
+      <ol className="space-y-2">
         {players.map((p) => {
           const color = PLAYER_COLORS[p.sessionIndex];
           const isMe = p.userId === currentUserId;
           const isCurrent = p.sessionIndex === currentIndex && phase !== "ended";
+          const accent = color?.piece ?? "#9ca3af";
           return (
             <li
               key={p.userId}
-              className={`flex items-center justify-between rounded-md border px-2 py-1.5 text-sm ${
+              className={`relative overflow-hidden rounded-xl border px-3 py-2 transition ${
                 isCurrent
-                  ? "border-cyan-400/50 bg-cyan-500/5"
-                  : "border-transparent"
+                  ? "border-white/15 bg-white/5"
+                  : "border-white/5 bg-black/20"
               }`}
+              style={
+                isCurrent
+                  ? { boxShadow: `0 0 0 1px ${accent}44, 0 8px 24px -12px ${accent}66` }
+                  : undefined
+              }
             >
-              <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className="h-3.5 w-3.5 rounded-full"
-                  style={{ backgroundColor: color?.piece ?? "#9ca3af" }}
-                />
-                <span className={`truncate ${isMe ? "font-semibold text-cyan-100" : "text-zinc-200"}`}>
-                  {p.nickname}
-                </span>
-                {isMe && (
-                  <span className="rounded bg-cyan-500/20 px-1 text-[10px] text-cyan-300">나</span>
-                )}
-                {!p.connected && (
-                  <span className="rounded bg-red-500/20 px-1 text-[10px] text-red-300">끊김</span>
-                )}
-              </div>
-              <div className="flex items-center gap-2 text-xs text-zinc-400">
-                <span>벽 {p.wallsPlaced}</span>
-                {phase === "ended" && (
-                  <span className="font-mono text-zinc-100">{p.score}점</span>
-                )}
+              {/* 왼쪽 accent bar */}
+              <span
+                className="absolute left-0 top-0 h-full w-0.5"
+                style={{ backgroundColor: accent, opacity: isCurrent ? 1 : 0.4 }}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      backgroundColor: accent,
+                      boxShadow: isCurrent
+                        ? `0 0 10px ${accent}aa, inset 0 0 0 1px rgba(255,255,255,0.15)`
+                        : "inset 0 0 0 1px rgba(255,255,255,0.1)",
+                    }}
+                  />
+                  <span
+                    className={`truncate text-sm ${
+                      isMe ? "font-semibold text-zinc-50" : "text-zinc-200"
+                    }`}
+                  >
+                    {p.nickname}
+                  </span>
+                  {isMe && (
+                    <span className="shrink-0 rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-medium text-cyan-200 ring-1 ring-cyan-400/30">
+                      나
+                    </span>
+                  )}
+                  {!p.connected && (
+                    <span className="shrink-0 rounded bg-red-500/20 px-1.5 py-0.5 text-[9px] font-medium text-red-300 ring-1 ring-red-400/30">
+                      끊김
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2 text-xs">
+                  <span className="rounded bg-white/5 px-1.5 py-0.5 text-zinc-400 ring-1 ring-white/5">
+                    벽 {p.wallsPlaced}
+                  </span>
+                  {phase === "ended" && (
+                    <span className="font-mono text-sm font-semibold text-zinc-50">
+                      {p.score}
+                      <span className="ml-0.5 text-[10px] text-zinc-500">점</span>
+                    </span>
+                  )}
+                </div>
               </div>
             </li>
           );

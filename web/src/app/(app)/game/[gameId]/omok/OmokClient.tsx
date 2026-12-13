@@ -3,6 +3,9 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 
 type Props = {
   gameId: string;
@@ -175,10 +178,13 @@ export function OmokClient({
     if (alreadyEnded) return;
     let cancelled = false;
     const client = new Client(colyseusUrl);
-    client
-      .joinById("", { token: accessToken, gameId })
-      .catch(() => client.join("omok", { token: accessToken, gameId }))
-      .then((room) => {
+
+    (async () => {
+      try {
+        const room: Room = await joinOrReconnect(client, gameId, "omok", {
+          token: accessToken,
+          gameId,
+        });
         if (cancelled) {
           room.leave();
           return;
@@ -196,7 +202,6 @@ export function OmokClient({
           setBidAmounts([]);
         });
         room.onMessage("positions_chosen", () => {
-          // bidding 시작 — 초기 amount 세팅
           setSelected([]);
           setBidAmounts(() => {
             const positions = roomRef.current?.state as unknown as ServerState | undefined;
@@ -206,6 +211,7 @@ export function OmokClient({
           });
         });
         room.onMessage("game_ended", (msg: FinalResult) => {
+          clearReconnectionToken(gameId);
           setResult(msg);
           setStatus("ended");
         });
@@ -220,11 +226,13 @@ export function OmokClient({
         room.onLeave(() => {
           setStatus("ended");
         });
-      })
-      .catch((e: Error) => {
+      } catch (e) {
+        if (cancelled) return;
         setStatus("error");
-        setError(e.message);
-      });
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+
     return () => {
       cancelled = true;
       if (roomRef.current) {
@@ -300,23 +308,25 @@ export function OmokClient({
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-4 sm:px-6">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-50">포인트 오목</h1>
-          <p className="text-xs text-zinc-400">
-            {state?.mode === "1v1" ? "원작 1:1" : `${state?.players.length ?? 0}인 개인전`} · 15×15
-            · 정확히 5목
-          </p>
-        </div>
-        <div className="flex items-center gap-2 text-xs">
-          <Link
-            href="/lobby"
-            className="rounded-md border border-white/10 px-3 py-1.5 text-zinc-300 hover:bg-white/5"
-          >
-            로비
-          </Link>
-        </div>
-      </div>
+      <GameHeader
+        gameType="point_omok_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
+              {state.mode === "1v1" ? "원작 1:1" : `${state.players.length}인 개인전`} · 15×15 · 정확히 5목
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnectionBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <p className="rounded-md border border-white/10 bg-zinc-900/40 p-3 text-xs text-zinc-400">
@@ -781,11 +791,22 @@ function FinalModal(props: {
               <span className="text-zinc-500">
                 5목 {r.fiveCount} · 돌 {r.stonesPlaced}
               </span>
-              {pointsMap.get(r.userId) !== undefined && (
-                <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-cyan-300">
-                  +{pointsMap.get(r.userId)}
-                </span>
-              )}
+              {(() => {
+                const pts = pointsMap.get(r.userId);
+                if (pts === undefined) return null;
+                const cls =
+                  pts > 0
+                    ? "bg-cyan-500/20 text-cyan-300"
+                    : pts < 0
+                      ? "bg-rose-500/20 text-rose-300"
+                      : "bg-white/10 text-zinc-300";
+                return (
+                  <span className={`rounded px-1.5 py-0.5 ${cls}`}>
+                    {pts > 0 ? "+" : ""}
+                    {pts}
+                  </span>
+                );
+              })()}
             </li>
           ))}
         </ol>
@@ -806,4 +827,15 @@ function FinalModal(props: {
       </div>
     </div>
   );
+}
+
+function ConnectionBadge({ status }: { status: ConnStatus }) {
+  const map: Record<ConnStatus, { label: string; cls: string }> = {
+    connecting: { label: "접속 중", cls: "bg-amber-500/20 text-amber-300" },
+    connected: { label: "접속됨", cls: "bg-green-500/20 text-green-300" },
+    error: { label: "오류", cls: "bg-red-500/20 text-red-300" },
+    ended: { label: "종료", cls: "bg-white/10 text-zinc-300" },
+  };
+  const { label, cls } = map[status];
+  return <span className={`rounded-full px-3 py-1 text-xs font-medium ${cls}`}>{label}</span>;
 }

@@ -61,22 +61,35 @@ export function applyMove(board: BoardState, from: number, to: number): BoardSta
 }
 
 // ---------------------------------------------------------------
-// 뒤집기: 2개 이상 블록을 "좌표 리스트" 로 선택 → 선택 좌표에 역순 재배치.
+// 뒤집기: 한 타워 내 연속된 2개 이상 블록을 선택 → 그 구간 상하 반전.
 // 좌표: { tower: number, index: number } — index 는 해당 타워 내 위치(0=맨위).
+//
+// 제약:
+//   - 모든 좌표의 tower 가 동일
+//   - 좌표 index 가 연속 (정렬 후 hole 없음)
+//   - 길이 >= 2
+// 선택 순서는 상관없음 — 항상 index 오름차순으로 정렬한 뒤 역순 재할당.
 // ---------------------------------------------------------------
 export type Coord = { tower: number; index: number };
 
 export function canFlip(board: BoardState, coords: Coord[]): boolean {
   if (coords.length < 2) return false;
-  // 중복 좌표 금지
-  const seen = new Set<string>();
+  const tower0 = coords[0].tower;
+  if (tower0 < 0 || tower0 >= board.towers.length) return false;
+  const tw = board.towers[tower0];
+
+  // 중복/다른 tower/범위 밖 체크
+  const indexSet = new Set<number>();
   for (const c of coords) {
-    const key = `${c.tower}:${c.index}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    if (c.tower < 0 || c.tower >= board.towers.length) return false;
-    const tw = board.towers[c.tower];
+    if (c.tower !== tower0) return false;
     if (c.index < 0 || c.index >= tw.length) return false;
+    if (indexSet.has(c.index)) return false;
+    indexSet.add(c.index);
+  }
+  // 연속성 체크: min~max 전부 포함되어야 함
+  const sorted = [...indexSet].sort((a, b) => a - b);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] !== sorted[i - 1] + 1) return false;
   }
   return true;
 }
@@ -86,12 +99,14 @@ export function applyFlip(board: BoardState, coords: Coord[]): BoardState {
     throw new Error(`invalid flip`);
   }
   const next = cloneBoard(board);
-  // 좌표 리스트에 있는 블록 ID 를 역순으로 재할당.
-  const blockIds = coords.map((c) => next.towers[c.tower][c.index]);
+  // index 오름차순 정렬 → 그 자리 블록 ID 를 역순으로 재할당 = 그 구간 상하 반전.
+  const sorted = [...coords].sort((a, b) => a.index - b.index);
+  const tower = sorted[0].tower;
+  const tw = next.towers[tower];
+  const blockIds = sorted.map((c) => tw[c.index]);
   const reversed = [...blockIds].reverse();
-  for (let i = 0; i < coords.length; i++) {
-    const c = coords[i];
-    next.towers[c.tower][c.index] = reversed[i];
+  for (let i = 0; i < sorted.length; i++) {
+    tw[sorted[i].index] = reversed[i];
   }
   return next;
 }

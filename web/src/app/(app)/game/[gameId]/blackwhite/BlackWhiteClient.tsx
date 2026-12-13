@@ -3,7 +3,10 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
 import { requestRematch } from "../../../rooms/actions";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 import { Tile } from "./Tile";
 import { playDraw, playLose, playSubmit, playWin } from "./sound";
 
@@ -100,32 +103,12 @@ export function BlackWhiteClient({
 
     (async () => {
       try {
-      let room: Room | null = null;
-      for (let attempt = 0; attempt < 4; attempt++) {
-        try {
-          room = await client.joinOrCreate("blackwhite", { gameId, token: accessToken });
-          // 재접속 토큰 저장
-          try {
-            localStorage.setItem(
-              `bw_reconnect_${gameId}`,
-              JSON.stringify({ token: room.reconnectionToken, ts: Date.now() }),
-            );
-          } catch {
-            // ignore quota
-          }
-          break;
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          if (msg.includes("duplicate_room_for_session") && attempt < 3) {
-            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-            continue;
-          }
-          throw e;
-        }
-      }
-      if (!room) throw new Error("joinOrCreate failed after retries");
+      const room: Room = await joinOrReconnect(client, gameId, "blackwhite", {
+        gameId,
+        token: accessToken,
+      });
       if (cancelled) {
-        room.leave(true);
+        room.leave();
         return;
       }
       roomRef.current = room;
@@ -205,6 +188,7 @@ export function BlackWhiteClient({
       room.onMessage(
         "game_ended",
         (msg: FinalResult) => {
+          clearReconnectionToken(gameId);
           setFinalResult(msg);
         },
       );
@@ -238,7 +222,7 @@ export function BlackWhiteClient({
       cancelled = true;
       const room = roomRef.current;
       roomRef.current = null;
-      if (room) room.leave(true);
+      if (room) room.leave();
     };
   }, [gameId, accessToken, colyseusUrl, alreadyEnded, currentUserId]);
 
@@ -292,50 +276,51 @@ export function BlackWhiteClient({
     return state.players.length === 2 && state.players.every((p) => p.rematchRequested);
   }, [state]);
 
-  // 양쪽 재대결 수락 → 호스트(side='a') 쪽에서 새 방 생성 서버액션 호출
+  // 양쪽 재대결 수락 → 양쪽 모두 서버액션 호출.
+  // 먼저 호출한 쪽: 새 room/session 생성 + redirect.
+  // 늦게 호출한 쪽: `requestRematch` 서두의 existing 분기에서 기존 세션 찾아 redirect.
+  // rooms.rematch_from UNIQUE + 23505 race fallback 이 겹침 보호.
+  // side='b' 는 "a" 보다 약간 늦게 호출해 race를 최소화.
   useEffect(() => {
     if (!bothRematch || rematchPending) return;
-    if (mySide !== "a") return;
     let cancelled = false;
-    (async () => {
+    const delay = mySide === "a" ? 0 : 400;
+    const timer = setTimeout(() => {
       if (cancelled) return;
-      setRematchPending(true);
-      try {
-        const r = await requestRematch(roomId);
+      void (async () => {
         if (cancelled) return;
-        if (!r.ok) {
-          setRematchError(r.error);
+        setRematchPending(true);
+        try {
+          const r = await requestRematch(roomId);
+          if (cancelled) return;
+          if (!r.ok) {
+            setRematchError(r.error);
+            setRematchPending(false);
+          }
+          // 성공 시 서버액션이 redirect — 여기 이후 코드 실행 안 됨.
+        } catch (e) {
+          if (cancelled) return;
+          const msg = e instanceof Error ? e.message : String(e);
+          if (msg.includes("NEXT_REDIRECT")) return;
+          setRematchError(msg);
           setRematchPending(false);
         }
-        // 성공 시 서버액션이 redirect — 여기 이후 코드 실행 안 됨.
-      } catch (e) {
-        if (cancelled) return;
-        const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("NEXT_REDIRECT")) return;
-        setRematchError(msg);
-        setRematchPending(false);
-      }
-    })();
+      })();
+    }, delay);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [bothRematch, mySide, roomId, rematchPending]);
 
-  // 상대 쪽: 새 세션이 시작되면 /game/<newSessionId>로 이동되지만, 대기 상태 표시
-  // (실제 이동은 상대방의 /rooms/[roomId] 리다이렉트 흐름으로 처리 — Phase D에서 완성)
-
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-3 py-4 sm:px-6 sm:py-6">
-      <header className="mb-3 flex items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">흑과 백</h1>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              {gameId.slice(0, 8)}
-            </span>
-          </div>
-          {state && (
-            <p className="mt-1 text-xs text-zinc-400">
+      <GameHeader
+        gameType="blackwhite_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
               phase <span className="font-mono text-zinc-200">{state.phase}</span>
               {state.currentRound > 0 && (
                 <>
@@ -345,11 +330,18 @@ export function BlackWhiteClient({
                   </span>
                 </>
               )}
-            </p>
-          )}
-        </div>
-        <ConnBadge status={status} />
-      </header>
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-6 text-sm text-zinc-400">

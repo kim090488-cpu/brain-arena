@@ -3,6 +3,9 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 
 type Props = {
   gameId: string;
@@ -121,22 +124,27 @@ export function TowerClient({
   const [now, setNow] = useState(Date.now());
   const [bidInput, setBidInput] = useState<string>("");
   const [selectedBlocks, setSelectedBlocks] = useState<Array<{ tower: number; index: number }>>([]);
+  const [mode, setMode] = useState<"move" | "flip">("move");
   const roomRef = useRef<Room | null>(null);
 
   useEffect(() => {
     if (alreadyEnded) return;
     let cancelled = false;
     const client = new Client(colyseusUrl);
-    client
-      .joinById("", { token: accessToken, gameId })
-      .catch(() => client.join("tower", { token: accessToken, gameId }))
-      .then((room) => {
+
+    (async () => {
+      try {
+        const room: Room = await joinOrReconnect(client, gameId, "tower", {
+          gameId,
+          token: accessToken,
+        });
         if (cancelled) {
           room.leave();
           return;
         }
         roomRef.current = room;
         setStatus("connected");
+
         room.onStateChange((s) => setState(snapshot(s as unknown as ServerState)));
         room.onMessage("round_started", (m: { round: number; target: number; optimalMoves: number; maxBid: number }) => {
           setLog((l) => [...l, `R${m.round} 목표 ${m.target} · 최적 ${m.optimalMoves} · 상한 ${m.maxBid}`]);
@@ -170,13 +178,18 @@ export function TowerClient({
         room.onMessage("round_skipped", () => {
           setLog((l) => [...l, "라운드 스킵 (선언 없음)"]);
         });
-        room.onMessage("game_ended", () => setStatus("ended"));
+        room.onMessage("game_ended", () => {
+          clearReconnectionToken(gameId);
+          setStatus("ended");
+        });
         room.onLeave(() => setStatus("ended"));
-      })
-      .catch((e: Error) => {
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
         setStatus("error");
-        setError(e.message);
-      });
+        setError(msg);
+      }
+    })();
+
     return () => {
       cancelled = true;
       if (roomRef.current) {
@@ -224,26 +237,35 @@ export function TowerClient({
     setSelectedBlocks((prev) => {
       const idx = prev.findIndex((c) => c.tower === tower && c.index === index);
       if (idx >= 0) return prev.filter((_, i) => i !== idx);
+      // 다른 타워의 블록이 이미 선택되어 있으면 선택 리셋 (한 타워만 허용)
+      if (prev.length > 0 && prev[0].tower !== tower) {
+        return [{ tower, index }];
+      }
       return [...prev, { tower, index }];
     });
   };
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-4 sm:px-6">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-50">수식 타워</h1>
-          <p className="text-xs text-zinc-400">
-            {state?.players.length ?? 0}인 경쟁 · 목표 {state?.targetScore ?? "?"}점
-          </p>
-        </div>
-        <Link
-          href="/lobby"
-          className="rounded-md border border-white/10 px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/5"
-        >
-          로비
-        </Link>
-      </div>
+      <GameHeader
+        gameType="tower_equation_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
+              {state.players.length}인 경쟁 · 목표 {state.targetScore}점
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnectionBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <p className="rounded-md border border-white/10 bg-zinc-900/40 p-3 text-xs text-zinc-400">
@@ -294,6 +316,7 @@ export function TowerClient({
             <TowerBoard
               state={state}
               isChallenger={!!isChallenger}
+              mode={mode}
               selectedBlocks={selectedBlocks}
               onBlockClick={toggleBlockSelect}
               onMoveTo={onMove}
@@ -334,27 +357,66 @@ export function TowerClient({
 
             {isChallenger && (
               <div className="rounded-xl border border-rose-400/30 bg-rose-500/5 p-3">
-                <h3 className="mb-2 text-sm font-semibold text-rose-200">도전 중</h3>
-                <p className="mb-2 text-xs text-zinc-300">
-                  타워 맨 위 블록을 다른 타워로 옮기거나, 블록을 여러 개 선택해 뒤집기, 완성된 타워를 클릭해 제출하세요.
-                </p>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={onFlip}
-                    disabled={selectedBlocks.length < 2}
-                    className="rounded-md bg-rose-500 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-40"
-                  >
-                    뒤집기 ({selectedBlocks.length}개 선택)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedBlocks([])}
-                    className="rounded-md border border-white/10 bg-black/20 px-3 py-1 text-xs text-zinc-300 hover:bg-white/5"
-                  >
-                    선택 해제
-                  </button>
+                <div className="mb-2 flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-rose-200">도전 중</h3>
+                  <div className="ml-auto flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode("move");
+                        setSelectedBlocks([]);
+                      }}
+                      className={`rounded-md border px-2 py-1 text-xs font-semibold transition ${
+                        mode === "move"
+                          ? "border-cyan-400 bg-cyan-500/20 text-cyan-100"
+                          : "border-white/10 bg-black/20 text-zinc-400 hover:bg-white/5"
+                      }`}
+                    >
+                      이동
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode("flip")}
+                      className={`rounded-md border px-2 py-1 text-xs font-semibold transition ${
+                        mode === "flip"
+                          ? "border-rose-400 bg-rose-500/20 text-rose-100"
+                          : "border-white/10 bg-black/20 text-zinc-400 hover:bg-white/5"
+                      }`}
+                    >
+                      뒤집기
+                    </button>
+                  </div>
                 </div>
+                {mode === "move" ? (
+                  <p className="text-xs text-zinc-300">
+                    <b>맨 위 블록</b>을 <b>드래그</b>해서 다른 타워 위에서 놓으면 이동합니다.
+                    각 타워 하단의 <b>제출</b> 버튼으로 수식 제출.
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    <p className="text-xs text-zinc-300">
+                      한 타워 안에서 <b>연속된 블록 2개 이상</b>을 클릭해 선택 → <b>뒤집기</b> 버튼을 누르면
+                      그 구간의 상하가 반전됩니다.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={onFlip}
+                        disabled={selectedBlocks.length < 2}
+                        className="rounded-md bg-rose-500 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-40"
+                      >
+                        뒤집기 실행 ({selectedBlocks.length}개 선택)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBlocks([])}
+                        className="rounded-md border border-white/10 bg-black/20 px-3 py-1 text-xs text-zinc-300 hover:bg-white/5"
+                      >
+                        선택 해제
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -406,7 +468,7 @@ export function TowerClient({
               <ul className="flex flex-col gap-1">
                 <li>맨 위 블록은 숫자, 아래로 연산(+N/−N/×N/÷N).</li>
                 <li>move: 타워 맨 위 블록 1개 이동 (1회).</li>
-                <li>flip: 2개 이상 블록 선택 후 뒤집기 (1회).</li>
+                <li>flip: 한 타워 내 연속된 2개 이상 블록 선택 → 상하 반전 (1회).</li>
                 <li>submit: 타워 클릭 → 선언 횟수 안에 target 완성 시 성공.</li>
               </ul>
             </div>
@@ -442,9 +504,20 @@ export function TowerClient({
   );
 }
 
+type DragState = {
+  fromTower: number;
+  blockId: number;
+  label: string;
+  kind: "digit" | "op";
+  x: number;
+  y: number;
+  hoverTower: number | null;
+};
+
 function TowerBoard({
   state,
   isChallenger,
+  mode,
   selectedBlocks,
   onBlockClick,
   onMoveTo,
@@ -452,86 +525,171 @@ function TowerBoard({
 }: {
   state: StateView;
   isChallenger: boolean;
+  mode: "move" | "flip";
   selectedBlocks: Array<{ tower: number; index: number }>;
   onBlockClick: (tower: number, index: number) => void;
   onMoveTo: (from: number, to: number) => void;
   onSubmitTower: (towerIndex: number) => void;
 }) {
-  const [movingFrom, setMovingFrom] = useState<number | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
   const selectedSet = new Set(selectedBlocks.map((c) => `${c.tower}:${c.index}`));
 
-  const onTowerTop = (towerIndex: number) => {
-    if (!isChallenger) return;
-    if (movingFrom === null) {
-      // 맨 위 블록을 pick → 이동 대기 상태
-      if (state.towers[towerIndex].length === 0) return;
-      setMovingFrom(towerIndex);
-    } else if (movingFrom === towerIndex) {
-      setMovingFrom(null);
-    } else {
-      onMoveTo(movingFrom, towerIndex);
-      setMovingFrom(null);
-    }
+  // Pointer 이동/릴리즈 글로벌 리스너 — 드래그 중일 때만 등록
+  useEffect(() => {
+    if (!drag) return;
+    const onPointerMove = (e: PointerEvent) => {
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const towerEl = el?.closest("[data-tower-idx]") as HTMLElement | null;
+      const hoverTower = towerEl ? parseInt(towerEl.dataset.towerIdx ?? "", 10) : null;
+      setDrag((d) =>
+        d ? { ...d, x: e.clientX, y: e.clientY, hoverTower: Number.isFinite(hoverTower) ? hoverTower : null } : null,
+      );
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const towerEl = el?.closest("[data-tower-idx]") as HTMLElement | null;
+      const target = towerEl ? parseInt(towerEl.dataset.towerIdx ?? "", 10) : null;
+      if (
+        target !== null &&
+        Number.isFinite(target) &&
+        target !== drag.fromTower
+      ) {
+        onMoveTo(drag.fromTower, target);
+      }
+      setDrag(null);
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [drag, onMoveTo]);
+
+  const startDrag = (e: React.PointerEvent, twIdx: number, blockId: number, label: string, kind: "digit" | "op") => {
+    if (!isChallenger || mode !== "move") return;
+    e.preventDefault();
+    setDrag({
+      fromTower: twIdx,
+      blockId,
+      label,
+      kind,
+      x: e.clientX,
+      y: e.clientY,
+      hoverTower: null,
+    });
   };
 
   return (
     <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-3">
       <div className="flex gap-2 overflow-x-auto">
-        {state.towers.map((twIds, twIdx) => (
-          <div key={twIdx} className="flex min-w-[80px] flex-col items-stretch gap-1">
-            <button
-              type="button"
-              onClick={() => onTowerTop(twIdx)}
-              disabled={!isChallenger}
-              className={`rounded-md border px-2 py-1 text-[11px] font-mono transition ${
-                movingFrom === twIdx
-                  ? "border-cyan-400/60 bg-cyan-500/20 text-cyan-100"
-                  : "border-white/10 bg-black/20 text-zinc-400 hover:bg-white/5"
-              } disabled:opacity-50`}
-              title="맨 위 블록 이동 (한번 더 클릭해 대상 타워)"
+        {state.towers.map((twIds, twIdx) => {
+          const isSource = drag?.fromTower === twIdx;
+          const isHoverTarget = drag && drag.hoverTower === twIdx && drag.fromTower !== twIdx;
+          return (
+            <div
+              key={twIdx}
+              data-tower-idx={twIdx}
+              className={`flex min-w-[88px] flex-col items-stretch gap-1 rounded-lg border p-1 transition ${
+                isSource
+                  ? "border-cyan-400/70 bg-cyan-500/5"
+                  : isHoverTarget
+                    ? "border-emerald-400/70 bg-emerald-500/10"
+                    : "border-transparent"
+              }`}
             >
-              T{twIdx}
-            </button>
-            <div className="flex flex-col gap-1">
-              {twIds.length === 0 && (
-                <div className="rounded-md border border-dashed border-white/10 py-6 text-center text-xs text-zinc-600">
-                  빈 타워
-                </div>
-              )}
-              {twIds.map((blockId, i) => {
-                const b = state.blocks[String(blockId)];
-                const label = b?.kind === "digit" ? String(b.value) : `${b?.op}${b?.value}`;
-                const sel = selectedSet.has(`${twIdx}:${i}`);
-                return (
-                  <button
-                    key={blockId}
-                    type="button"
-                    onClick={() => onBlockClick(twIdx, i)}
-                    disabled={!isChallenger}
-                    className={`rounded-md border px-2 py-2 text-center font-mono text-sm transition ${
-                      sel
-                        ? "border-rose-400/70 bg-rose-500/20 text-rose-100"
-                        : b?.kind === "digit"
-                          ? "border-cyan-400/40 bg-cyan-500/10 text-cyan-100"
-                          : "border-amber-400/40 bg-amber-500/10 text-amber-100"
-                    } disabled:opacity-50 hover:brightness-110`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+              <div className="rounded-md border border-white/10 bg-black/30 px-2 py-1 text-center text-[11px] font-mono text-zinc-300">
+                타워 {twIdx + 1}
+              </div>
+              <div className="flex flex-col gap-1">
+                {twIds.length === 0 && (
+                  <div className="rounded-md border border-dashed border-white/10 py-6 text-center text-xs text-zinc-600">
+                    빈 타워
+                  </div>
+                )}
+                {twIds.map((blockId, i) => {
+                  const b = state.blocks[String(blockId)];
+                  if (!b) return null;
+                  const label = b.kind === "digit" ? String(b.value) : `${b.op}${b.value}`;
+                  const sel = selectedSet.has(`${twIdx}:${i}`);
+                  const isDraggableTop = mode === "move" && i === 0 && isChallenger;
+                  const isBeingDragged = drag?.blockId === blockId;
+                  return (
+                    <button
+                      key={blockId}
+                      type="button"
+                      onPointerDown={isDraggableTop ? (e) => startDrag(e, twIdx, blockId, label, b.kind) : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (mode === "flip" && isChallenger) {
+                          onBlockClick(twIdx, i);
+                        }
+                      }}
+                      disabled={!isChallenger}
+                      className={`rounded-md border px-2 py-2 text-center font-mono text-sm transition ${
+                        sel
+                          ? "border-rose-400/70 bg-rose-500/20 text-rose-100"
+                          : b.kind === "digit"
+                            ? "border-cyan-400/40 bg-cyan-500/10 text-cyan-100"
+                            : "border-amber-400/40 bg-amber-500/10 text-amber-100"
+                      } ${isBeingDragged ? "opacity-30" : ""} ${
+                        isDraggableTop ? "cursor-grab active:cursor-grabbing touch-none" : ""
+                      } disabled:opacity-50 hover:brightness-110`}
+                      style={isDraggableTop ? { touchAction: "none" } : undefined}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSubmitTower(twIdx);
+                }}
+                disabled={!isChallenger || twIds.length === 0}
+                className="rounded-md border border-emerald-400/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40"
+              >
+                제출
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => onSubmitTower(twIdx)}
-              disabled={!isChallenger || twIds.length === 0}
-              className="rounded-md border border-emerald-400/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40"
-            >
-              제출
-            </button>
-          </div>
-        ))}
+          );
+        })}
       </div>
+
+      {/* 드래그 중 떠다니는 블록 (커서 따라감) */}
+      {drag && (
+        <div
+          style={{
+            position: "fixed",
+            left: drag.x - 24,
+            top: drag.y - 24,
+            pointerEvents: "none",
+            zIndex: 50,
+          }}
+          className={`rounded-md border px-3 py-2 font-mono text-sm shadow-lg ${
+            drag.kind === "digit"
+              ? "border-cyan-400 bg-cyan-500/40 text-cyan-50"
+              : "border-amber-400 bg-amber-500/40 text-amber-50"
+          }`}
+        >
+          {drag.label}
+        </div>
+      )}
     </div>
   );
+}
+
+function ConnectionBadge({ status }: { status: ConnStatus }) {
+  const map: Record<ConnStatus, { label: string; cls: string }> = {
+    connecting: { label: "접속 중", cls: "bg-amber-500/20 text-amber-300" },
+    connected: { label: "접속됨", cls: "bg-green-500/20 text-green-300" },
+    error: { label: "오류", cls: "bg-red-500/20 text-red-300" },
+    ended: { label: "종료", cls: "bg-white/10 text-zinc-300" },
+  };
+  const { label, cls } = map[status];
+  return <span className={`rounded-full px-3 py-1 text-xs font-medium ${cls}`}>{label}</span>;
 }

@@ -3,6 +3,9 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 import { CardDeck } from "./CardDeck";
 import { FormulaInput } from "./FormulaInput";
 import { TargetBoard, type CellView } from "./TargetBoard";
@@ -114,23 +117,12 @@ export function ArcheryClient({
     const client = new Client(colyseusUrl);
     (async () => {
       try {
-        let room: Room | null = null;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          try {
-            room = await client.joinOrCreate("archery", { gameId, token: accessToken });
-            break;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (msg.includes("duplicate_room_for_session") && attempt < 3) {
-              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-              continue;
-            }
-            throw e;
-          }
-        }
-        if (!room) throw new Error("joinOrCreate failed after retries");
+        const room: Room = await joinOrReconnect(client, gameId, "archery", {
+          gameId,
+          token: accessToken,
+        });
         if (cancelled) {
-          room.leave(true);
+          room.leave();
           return;
         }
         roomRef.current = room;
@@ -266,6 +258,7 @@ export function ArcheryClient({
             claims: Array<{ round: number; side: Side; ring: number; index: number; value: number; formula: string; userId: string }>;
             pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
           }) => {
+            clearReconnectionToken(gameId);
             setFinalPopup({
               reason: msg.reason,
               winnerSide: msg.winnerSide,
@@ -309,7 +302,7 @@ export function ArcheryClient({
       cancelled = true;
       const room = roomRef.current;
       roomRef.current = null;
-      if (room) room.leave(true);
+      if (room) room.leave();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId, accessToken, colyseusUrl, alreadyEnded]);
@@ -391,64 +384,70 @@ export function ArcheryClient({
     );
   }, [state]);
 
+  // 양쪽 모두 서버액션 호출. side='a' 는 즉시, 'b' 는 400ms 지연 → race 최소화.
+  // 늦게 호출한 쪽은 서버액션 서두의 existing 분기 또는 23505 fallback 으로 기존 세션 redirect.
   useEffect(() => {
     if (!bothRematch || rematchPending) return;
-    if (mySide !== "a") return;
     let cancelled = false;
-    (async () => {
+    const delay = mySide === "a" ? 0 : 400;
+    const timer = setTimeout(() => {
       if (cancelled) return;
-      setRematchPending(true);
-      try {
-        const r = await requestRematch(roomId);
+      void (async () => {
         if (cancelled) return;
-        if (!r.ok) {
-          setRematchError(r.error);
+        setRematchPending(true);
+        try {
+          const r = await requestRematch(roomId);
+          if (cancelled) return;
+          if (!r.ok) {
+            setRematchError(r.error);
+            setRematchPending(false);
+          }
+        } catch (e) {
+          if (cancelled) return;
+          const msg = e instanceof Error ? e.message : String(e);
+          if (msg.includes("NEXT_REDIRECT")) return;
+          setRematchError(msg);
           setRematchPending(false);
         }
-      } catch (e) {
-        if (cancelled) return;
-        const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("NEXT_REDIRECT")) return;
-        setRematchError(msg);
-        setRematchPending(false);
-      }
-    })();
+      })();
+    }, delay);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [bothRematch, mySide, roomId, rematchPending]);
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-3 py-4 sm:px-6 sm:py-6">
-      <header className="mb-3 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">수식 양궁</h1>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              {gameId.slice(0, 8)}
-            </span>
-            {state && (
-              <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-                {state.mode}
-              </span>
-            )}
-          </div>
-          {state && (
-            <p className="mt-1 text-xs text-zinc-400">
-              phase <span className="font-mono text-zinc-200">{state.phase}</span>
+      <GameHeader
+        gameType="archery_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
+              <span className="font-mono text-zinc-300">{state.mode}</span>
+              {" · phase "}
+              <span className="font-mono text-zinc-200">{state.phase}</span>
               {state.currentRound > 0 && (
                 <>
-                  {" · "}round{" "}
+                  {" · round "}
                   <span className="font-mono text-zinc-200">
                     {state.currentRound}/{state.totalRounds}
                   </span>
                 </>
               )}
-            </p>
-          )}
-        </div>
-        <ConnBadge status={status} />
-      </header>
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-6 text-sm text-zinc-400">
@@ -828,7 +827,14 @@ function FinalModal({
         <p className="mb-4 text-xs text-zinc-400">
           {popup.reason === "target_score" ? "목표 점수 도달" : popup.reason === "rounds_done" ? "6라운드 종료" : "상대 연결 끊김"}
           {" · "}획득 포인트{" "}
-          <span className="font-mono text-emerald-300">+{earned}P</span>
+          <span
+            className={`font-mono ${
+              earned > 0 ? "text-emerald-300" : earned < 0 ? "text-rose-400" : "text-zinc-400"
+            }`}
+          >
+            {earned > 0 ? "+" : ""}
+            {earned}P
+          </span>
         </p>
 
         <div className="mb-4 max-h-60 overflow-y-auto rounded-md border border-white/5 bg-black/20">

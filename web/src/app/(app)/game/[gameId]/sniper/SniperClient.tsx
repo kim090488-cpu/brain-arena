@@ -3,11 +3,14 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
 import { PlayCard } from "./Card";
 import { BetPanel } from "./BetPanel";
 import { SnipeModal } from "./SnipeModal";
 import { ShowdownOverlay, type HandResultPayload } from "./ShowdownOverlay";
 import { HandRankLabel, PLAYER_ACCENT, rankKr } from "./logic";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 
 type Props = {
   gameId: string;
@@ -117,23 +120,12 @@ export function SniperClient({
 
     (async () => {
       try {
-        let room: Room | null = null;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          try {
-            room = await client.joinOrCreate("sniper", { gameId, token: accessToken });
-            break;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (msg.includes("duplicate_room_for_session") && attempt < 3) {
-              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-              continue;
-            }
-            throw e;
-          }
-        }
-        if (!room) throw new Error("joinOrCreate failed after retries");
+        const room: Room = await joinOrReconnect(client, gameId, "sniper", {
+          gameId,
+          token: accessToken,
+        });
         if (cancelled) {
-          room.leave(true);
+          room.leave();
           return;
         }
         roomRef.current = room;
@@ -264,6 +256,7 @@ export function SniperClient({
             rankings: FinalRanking[];
             pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
           }) => {
+            clearReconnectionToken(gameId);
             setEndedAtMs(Date.now());
             setFinalResult({ rankings: msg.rankings, pointsAwarded: msg.pointsAwarded });
             pushLog("게임 종료", "event");
@@ -291,7 +284,7 @@ export function SniperClient({
       cancelled = true;
       const room = roomRef.current;
       roomRef.current = null;
-      if (room) room.leave(true);
+      if (room) room.leave();
     };
   }, [gameId, accessToken, colyseusUrl, alreadyEnded]);
 
@@ -333,26 +326,26 @@ export function SniperClient({
 
   return (
     <div className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
-      <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">스나이퍼 홀덤</h1>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              {gameId.slice(0, 8)}
-            </span>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              room {roomId.slice(0, 8)}
-            </span>
-          </div>
-          {state && (
-            <p className="mt-1 text-sm text-zinc-400">
+      <GameHeader
+        gameType="sniper_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
               phase <span className="font-mono text-zinc-200">{state.phase}</span>
               {" · "}핸드 <span className="font-mono text-zinc-200">{Math.min(state.currentHand + 1, state.totalHands)}</span>/{state.totalHands}
-            </p>
-          )}
-        </div>
-        <ConnectionBadge status={status} />
-      </header>
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnectionBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-6 text-sm text-zinc-400">
@@ -766,7 +759,14 @@ function FinalResultOverlay({
                   <div className="font-mono text-lg font-semibold text-zinc-100">{r.chips}</div>
                   <div className="text-[10px] text-zinc-500">최종 칩</div>
                   {pts !== undefined && (
-                    <div className="mt-0.5 text-xs font-semibold text-amber-300">+{pts} 포인트</div>
+                    <div
+                      className={`mt-0.5 text-xs font-semibold ${
+                        pts > 0 ? "text-amber-300" : pts < 0 ? "text-rose-400" : "text-zinc-400"
+                      }`}
+                    >
+                      {pts > 0 ? "+" : ""}
+                      {pts} 포인트
+                    </div>
                   )}
                 </div>
               </li>

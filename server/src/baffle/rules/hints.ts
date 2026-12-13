@@ -68,7 +68,7 @@ function ruleToTemplate(rule: Rule, idx: number): RuleTemplate {
 
 function nodeTokens(n: ConditionNode, pathPrefix: string): HintToken[] {
   if (n.op === "COND") return condTokens(n.condition, pathPrefix);
-  const sep = n.op === "AND" ? " AND " : " OR ";
+  const sep = n.op === "AND" ? " 그리고 " : " 또는 ";
   const out: HintToken[] = [{ kind: "literal", text: "(" }];
   n.children.forEach((c, i) => {
     if (i > 0) out.push({ kind: "literal", text: sep });
@@ -97,15 +97,15 @@ function condTokens(c: Condition, p: string): HintToken[] {
   switch (c.kind) {
     // A. 다른 종목 상승/하락
     case "stock_rose":
-      return [H("t", c.target, "symbol"), L(" "), H("a", "상승", "action")];
+      return [H("t", c.target, "symbol"), L("가 "), H("a", "상승", "action")];
     case "stock_fell":
-      return [H("t", c.target, "symbol"), L(" "), H("a", "하락", "action")];
+      return [H("t", c.target, "symbol"), L("가 "), H("a", "하락", "action")];
     case "count_rose_at_least":
       return [
         ...joinSymbols(c.targets, p),
         L(" 중 "),
         H("n", String(c.threshold), "num"),
-        L("개 이상 "),
+        L("종목 이상 "),
         H("a", "상승", "action"),
       ];
     case "count_fell_at_least":
@@ -113,7 +113,7 @@ function condTokens(c: Condition, p: string): HintToken[] {
         ...joinSymbols(c.targets, p),
         L(" 중 "),
         H("n", String(c.threshold), "num"),
-        L("개 이상 "),
+        L("종목 이상 "),
         H("a", "하락", "action"),
       ];
     case "all_rose":
@@ -123,127 +123,161 @@ function condTokens(c: Condition, p: string): HintToken[] {
 
     // B. 거래량
     case "volume_at_least":
-      return [H("t", c.target, "symbol"), L(" 거래량 "), H("n", String(c.qty), "num"), L("+")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 거래량이 "),
+        H("n", String(c.qty), "num"),
+        L("주 이상"),
+      ];
     case "volume_at_most":
-      return [H("t", c.target, "symbol"), L(" 거래량 "), H("n", String(c.qty), "num"), L(" 이하")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 거래량이 "),
+        H("n", String(c.qty), "num"),
+        L("주 이하"),
+      ];
     case "volume_increased":
-      return [H("t", c.target, "symbol"), L(" 거래량 "), H("a", "증가", "action")];
+      return [H("t", c.target, "symbol"), L(" 거래량이 "), H("a", "증가", "action")];
     case "volume_decreased":
-      return [H("t", c.target, "symbol"), L(" 거래량 "), H("a", "감소", "action")];
+      return [H("t", c.target, "symbol"), L(" 거래량이 "), H("a", "감소", "action")];
     case "volume_growth_at_least":
       return [
         H("t", c.target, "symbol"),
-        L(" 거래량 "),
+        L(" 거래량이 "),
         H("n", `${c.pct}%`, "num"),
-        L("+ "),
+        L(" 이상 "),
         H("a", "증가", "action"),
       ];
     case "volume_rank_top":
       return [
         H("t", c.target, "symbol"),
-        L(" 거래량 "),
+        L("가 거래량 상위 "),
         H("n", String(c.rank), "num"),
-        L("위 이내"),
+        L("위 안"),
       ];
 
     // C. 보유량
     case "total_held_at_least":
       return [
         H("t", c.target, "symbol"),
-        L(" 총보유 "),
+        L(" 전체 보유 합계가 "),
         H("n", String(c.qty), "num"),
-        L("+"),
+        L("주 이상"),
       ];
     case "total_held_at_most":
       return [
         H("t", c.target, "symbol"),
-        L(" 총보유 "),
+        L(" 전체 보유 합계가 "),
         H("n", String(c.qty), "num"),
-        L(" 이하"),
+        L("주 이하"),
       ];
     case "any_player_held_at_least":
       return [
-        L("누군가 "),
         H("t", c.target, "symbol"),
-        L(" "),
+        L("를 "),
         H("n", String(c.qty), "num"),
-        L("+ 보유"),
+        L("주 이상 보유한 플레이어 있음"),
       ];
     case "held_ratio_at_least":
       return [
         H("t", c.target, "symbol"),
-        L(" 보유비중 "),
+        L("가 전체 보유량 중 "),
         H("n", `${c.pct}%`, "num"),
-        L("+"),
+        L(" 이상 차지"),
       ];
     case "total_held_increased":
-      return [H("t", c.target, "symbol"), L(" 보유 "), H("a", "증가", "action")];
+      return [H("t", c.target, "symbol"), L(" 전체 보유량이 "), H("a", "증가", "action")];
     case "total_held_decreased":
-      return [H("t", c.target, "symbol"), L(" 보유 "), H("a", "감소", "action")];
+      return [H("t", c.target, "symbol"), L(" 전체 보유량이 "), H("a", "감소", "action")];
 
     // D. 매수/매도
     case "buy_volume_at_least":
-      return [H("t", c.target, "symbol"), L(" 매수 "), H("n", String(c.qty), "num"), L("+")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 매수량이 "),
+        H("n", String(c.qty), "num"),
+        L("주 이상"),
+      ];
     case "sell_volume_at_least":
-      return [H("t", c.target, "symbol"), L(" 매도 "), H("n", String(c.qty), "num"), L("+")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 매도량이 "),
+        H("n", String(c.qty), "num"),
+        L("주 이상"),
+      ];
     case "net_buy_at_least":
-      return [H("t", c.target, "symbol"), L(" 순매수 "), H("n", String(c.qty), "num"), L("+")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 순매수가 "),
+        H("n", String(c.qty), "num"),
+        L("주 이상"),
+      ];
     case "net_sell_at_least":
-      return [H("t", c.target, "symbol"), L(" 순매도 "), H("n", String(c.qty), "num"), L("+")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 순매도가 "),
+        H("n", String(c.qty), "num"),
+        L("주 이상"),
+      ];
     case "buy_exceeds_sell":
       return [
         H("t", c.target, "symbol"),
-        L(" "),
-        H("a", "매수>매도", "action"),
+        L("는 "),
+        H("a", "매수가 매도보다 많음", "action"),
       ];
     case "sell_exceeds_buy":
       return [
         H("t", c.target, "symbol"),
-        L(" "),
-        H("a", "매도>매수", "action"),
+        L("는 "),
+        H("a", "매도가 매수보다 많음", "action"),
       ];
 
     // E. 가격
     case "price_at_least":
-      return [H("t", c.target, "symbol"), L(" 가격 "), H("n", String(c.price), "num"), L("+")];
+      return [
+        H("t", c.target, "symbol"),
+        L(" 가격이 "),
+        H("n", String(c.price), "num"),
+        L("원 이상"),
+      ];
     case "price_at_most":
       return [
         H("t", c.target, "symbol"),
-        L(" 가격 "),
+        L(" 가격이 "),
         H("n", String(c.price), "num"),
-        L(" 이하"),
+        L("원 이하"),
       ];
     case "price_rose_pct_at_least":
       return [
         H("t", c.target, "symbol"),
-        L(" "),
+        L(" 가격이 "),
         H("n", `${c.pct}%`, "num"),
-        L("+ "),
+        L(" 이상 "),
         H("a", "상승", "action"),
       ];
     case "price_fell_pct_at_least":
       return [
         H("t", c.target, "symbol"),
-        L(" "),
+        L(" 가격이 "),
         H("n", `${c.pct}%`, "num"),
-        L("+ "),
+        L(" 이상 "),
         H("a", "하락", "action"),
       ];
     case "price_broke_above":
       return [
         H("t", c.target, "symbol"),
-        L(" "),
+        L(" 가격이 "),
         H("n", String(c.price), "num"),
-        L(" "),
+        L("원 위로 "),
         H("a", "돌파", "action"),
       ];
     case "price_broke_below":
       return [
         H("t", c.target, "symbol"),
-        L(" "),
+        L(" 가격이 "),
         H("n", String(c.price), "num"),
-        L(" "),
-        H("a", "하향", "action"),
+        L("원 아래로 "),
+        H("a", "하락", "action"),
       ];
   }
 }

@@ -89,7 +89,7 @@ describe("canFlip / applyFlip", () => {
     expect(flipped.towers[0]).toEqual([1, 3, 2]);
   });
 
-  it("여러 타워에 걸친 뒤집기", () => {
+  it("여러 타워에 걸친 뒤집기는 거부", () => {
     const blocks = [
       mkDigit(1, 7),
       mkOp(2, "+", 3),
@@ -97,14 +97,40 @@ describe("canFlip / applyFlip", () => {
       mkOp(4, "-", 2),
     ];
     const board = makeBoard(blocks, [[1, 2], [3, 4]]);
-    const flipped = applyFlip(board, [
-      { tower: 0, index: 1 }, // id=2
-      { tower: 1, index: 0 }, // id=3
-      { tower: 1, index: 1 }, // id=4
+    expect(
+      canFlip(board, [
+        { tower: 0, index: 1 },
+        { tower: 1, index: 0 },
+      ]),
+    ).toBe(false);
+  });
+
+  it("연속되지 않은 index 는 거부 (hole 금지)", () => {
+    const blocks = [mkDigit(1, 7), mkOp(2, "+", 3), mkOp(3, "*", 5)];
+    const board = makeBoard(blocks, [[1, 2, 3], []]);
+    expect(
+      canFlip(board, [
+        { tower: 0, index: 0 },
+        { tower: 0, index: 2 },
+      ]),
+    ).toBe(false);
+  });
+
+  it("선택 순서가 임의여도 결과는 같음 (index 기준 반전)", () => {
+    const blocks = [mkDigit(1, 7), mkOp(2, "+", 3), mkOp(3, "*", 5)];
+    const board = makeBoard(blocks, [[1, 2, 3], []]);
+    const ordered = applyFlip(board, [
+      { tower: 0, index: 0 },
+      { tower: 0, index: 1 },
+      { tower: 0, index: 2 },
     ]);
-    // 역순: [4, 3, 2] 가 좌표 (0,1), (1,0), (1,1) 에 배치
-    expect(flipped.towers[0]).toEqual([1, 4]);
-    expect(flipped.towers[1]).toEqual([3, 2]);
+    const shuffled = applyFlip(board, [
+      { tower: 0, index: 2 },
+      { tower: 0, index: 0 },
+      { tower: 0, index: 1 },
+    ]);
+    expect(ordered.towers[0]).toEqual([3, 2, 1]); // 상하 반전
+    expect(shuffled.towers[0]).toEqual([3, 2, 1]);
   });
 
   it("같은 좌표 두 번 뒤집기 → 원상복구", () => {

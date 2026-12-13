@@ -3,9 +3,12 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Client, Room } from "colyseus.js";
+import { joinOrReconnect, clearReconnectionToken } from "@/lib/colyseus-reconnect";
 import { CardGrid } from "./CardGrid";
 import { PixelGrid } from "./PixelGrid";
 import { unionMasks } from "./digits";
+import { ForfeitButton } from "../ForfeitButton";
+import { GameHeader, GAME_THEME } from "../GameHeader";
 
 type Props = {
   gameId: string;
@@ -121,23 +124,12 @@ export function PixelClient({
 
     (async () => {
       try {
-        let room: Room | null = null;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          try {
-            room = await client.joinOrCreate("pixel", { gameId, token: accessToken });
-            break;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (msg.includes("duplicate_room_for_session") && attempt < 3) {
-              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-              continue;
-            }
-            throw e;
-          }
-        }
-        if (!room) throw new Error("joinOrCreate failed after retries");
+        const room: Room = await joinOrReconnect(client, gameId, "pixel", {
+          gameId,
+          token: accessToken,
+        });
         if (cancelled) {
-          room.leave(true);
+          room.leave();
           return;
         }
         roomRef.current = room;
@@ -319,6 +311,7 @@ export function PixelClient({
             rankings: Rankings;
             pointsAwarded?: Array<{ userId: string; pointsAwarded: number }>;
           }) => {
+            clearReconnectionToken(gameId);
             setEndedAtMs(Date.now());
             setFinalResult({ rankings: msg.rankings, pointsAwarded: msg.pointsAwarded });
           },
@@ -352,7 +345,7 @@ export function PixelClient({
       cancelled = true;
       const room = roomRef.current;
       roomRef.current = null;
-      if (room) room.leave(true);
+      if (room) room.leave();
     };
     // state는 handler용으로만 쓰므로 deps에서 제외(핸들러가 stale일 때는 pushLog에서 fallback 처리됨)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -423,19 +416,12 @@ export function PixelClient({
 
   return (
     <div className="mx-auto w-full max-w-6xl flex-1 px-3 py-4 sm:px-6 sm:py-6">
-      <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold text-zinc-50">픽셀 넘버</h1>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              {gameId.slice(0, 8)}
-            </span>
-            <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
-              room {roomId.slice(0, 8)}
-            </span>
-          </div>
-          {state && (
-            <p className="mt-1 text-sm text-zinc-400">
+      <GameHeader
+        gameType="pixel_v1"
+        gameIdShort={gameId.slice(0, 6)}
+        statusLine={
+          state && (
+            <>
               phase <span className="font-mono text-zinc-200">{state.phase}</span>
               {state.currentRound > 0 && (
                 <>
@@ -445,11 +431,18 @@ export function PixelClient({
                   </span>
                 </>
               )}
-            </p>
-          )}
-        </div>
-        <ConnectionBadge status={status} />
-      </header>
+            </>
+          )
+        }
+        right={
+          <>
+            {status === "connected" && state?.phase !== "ended" && (
+              <ForfeitButton onConfirm={() => roomRef.current?.send("forfeit")} />
+            )}
+            <ConnectionBadge status={status} />
+          </>
+        }
+      />
 
       {status === "connecting" && (
         <div className="rounded-xl border border-white/10 bg-zinc-900/40 p-6 text-sm text-zinc-400">
@@ -958,8 +951,17 @@ function FinalModal({
                   <span className="font-mono text-zinc-100">{r.score}점</span>
                   <span className="text-green-300">+{r.correctCount}</span>
                   <span className="text-rose-300">-{r.wrongCount}</span>
-                  <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-emerald-300">
-                    +{earned}P
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      earned > 0
+                        ? "bg-white/10 text-emerald-300"
+                        : earned < 0
+                          ? "bg-rose-500/10 text-rose-300"
+                          : "bg-white/5 text-zinc-400"
+                    }`}
+                  >
+                    {earned > 0 ? "+" : ""}
+                    {earned}P
                   </span>
                 </div>
               </li>
