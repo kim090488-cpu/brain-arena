@@ -46,6 +46,12 @@ export class RussianRoom extends Room<RussianState> {
   private started = false;
   private finalized = false;
   private actionSeq = 0;
+  /**
+   * 봇/플레이어가 자체 investigate 로 얻은 결과 캐시 (서버 전용).
+   *   key: userId → Map<slot, hit>
+   * rotate 발생 시 전체 비움. exchange 발생 시 a/b 가 서로 swap 되게 유지.
+   */
+  private privateInvestigations = new Map<string, Map<number, boolean>>();
 
   async onCreate(options: CreateOptions) {
     if (!options?.gameId) throw new Error("gameId is required");
@@ -321,10 +327,14 @@ export class RussianRoom extends Room<RussianState> {
   }
 
   /**
-   * 봇 heuristic (러시안):
-   *   - action 단계: 60% end_action 즉시. 아니면 가능하면 investigate(비용 낮음), 그 다음 턴 종료.
-   *                 최대 2회 액션 후 반드시 end_action.
-   *   - trigger 단계: credits < 5 면 자기 자신 쏴서 안전(미스 확률↑), 아니면 랜덤 생존자 지목.
+   * 봇 heuristic (러시안) — 고수 수준:
+   *   - action 단계: 조사 정보로 pointer 상태 확인.
+   *       pointer known-danger → rotate (여유 있으면) 또는 exchange 로 safe-slot 과 교환.
+   *       pointer known-safe   → 즉시 end_action.
+   *       pointer unknown     → investigate (크레딧 여유 있을 때) 후 재귀 판단.
+   *   - trigger 단계:
+   *       pointer known-safe → 자기 자신에게 (안전 pass).
+   *       아니면 다른 생존자 랜덤.
    */
   private scheduleBotIfTurn() {
     if (this.state.phase !== "action" && this.state.phase !== "trigger") return;
@@ -352,30 +362,73 @@ export class RussianRoom extends Room<RussianState> {
     if (!player || !player.alive) return;
     if (player.sessionIndex !== this.state.currentPlayerIndex) return;
 
-    // 2회 이상 액션했거나, 60% 확률로 즉시 end_action
-    if (actionCount >= 2 || Math.random() < 0.6) {
+    // 안전장치: 과잉 행동 방지
+    if (actionCount >= 3) {
       this.startTriggerPhase();
       return;
     }
 
-    if (player.credits >= this.state.investigationCost) {
-      // 랜덤 슬롯 조사 (서버 전용, 결과는 봇이 활용하지 않음)
-      const slot = Math.floor(Math.random() * this.state.cylinderSlots);
-      player.credits -= this.state.investigationCost;
-      player.investigationsMade += 1;
-      const hit = this.cylinder[slot];
-      void this.logAction(player.userId, "investigate", {
-        slot,
-        cost: this.state.investigationCost,
-      });
-      void this.persistPrivateInfo(player.userId, slot, hit);
-      this.broadcast("action_result", {
-        userId: player.userId,
-        kind: "investigate",
-        slot,
-        creditsAfter: player.credits,
-      });
-      // 다음 액션 결정
+    const myKnown = this.privateInvestigations.get(uid) ?? new Map<number, boolean>();
+    const pointer = this.state.pointer;
+    const pointerKnown = myKnown.get(pointer); // true=danger, false=safe, undefined=unknown
+    const canRotate = player.credits >= this.state.rotationCost;
+    const canExchange = player.credits >= this.state.bulletExchangeCost;
+    const canInvestigate = player.credits >= this.state.investigationCost;
+
+    // 1) pointer 가 known-danger → 피한다
+    if (pointerKnown === true) {
+      // 선호: known-safe 슬롯과 exchange (비용 낮을 가능성)
+      const safeSlots: number[] = [];
+      for (const [s, hit] of myKnown.entries()) {
+        if (!hit && s !== pointer) safeSlots.push(s);
+      }
+      if (canExchange && safeSlots.length > 0) {
+        const other = safeSlots[Math.floor(Math.random() * safeSlots.length)];
+        this.botDoExchange(player, pointer, other);
+        this.clock.setTimeout(() => {
+          if (this.state.phase !== "action") return;
+          if (this.state.currentPlayerIndex !== player.sessionIndex) return;
+          this.botAct(uid, actionCount + 1);
+        }, botThinkDelay(900, 1600));
+        return;
+      }
+      if (canRotate) {
+        this.botDoRotate(player);
+        this.clock.setTimeout(() => {
+          if (this.state.phase !== "action") return;
+          if (this.state.currentPlayerIndex !== player.sessionIndex) return;
+          this.botAct(uid, actionCount + 1);
+        }, botThinkDelay(900, 1600));
+        return;
+      }
+      // 피할 수 없음 → 트리거 (다른 사람에게 쏘기)
+      this.startTriggerPhase();
+      return;
+    }
+
+    // 2) pointer 가 known-safe → 지체 없이 종료 (자기 자신 쏘면 안전)
+    if (pointerKnown === false) {
+      this.startTriggerPhase();
+      return;
+    }
+
+    // 3) pointer unknown → investigate
+    if (canInvestigate) {
+      // 전략: pointer 슬롯을 우선 조사. 이미 조사했으면 다른 미조사 슬롯.
+      let targetSlot = pointer;
+      if (myKnown.has(targetSlot)) {
+        const unknown: number[] = [];
+        for (let i = 0; i < this.state.cylinderSlots; i++) {
+          if (!myKnown.has(i)) unknown.push(i);
+        }
+        if (unknown.length === 0) {
+          // 모든 슬롯 조사 완료 → 종료
+          this.startTriggerPhase();
+          return;
+        }
+        targetSlot = unknown[Math.floor(Math.random() * unknown.length)];
+      }
+      this.botDoInvestigate(player, targetSlot);
       this.clock.setTimeout(() => {
         if (this.state.phase !== "action") return;
         if (this.state.currentPlayerIndex !== player.sessionIndex) return;
@@ -384,8 +437,73 @@ export class RussianRoom extends Room<RussianState> {
       return;
     }
 
-    // 비용 부족 → 턴 종료
+    // 4) 아무것도 못 함 → 종료
     this.startTriggerPhase();
+  }
+
+  private botDoInvestigate(player: RussianPlayerState, slot: number) {
+    player.credits -= this.state.investigationCost;
+    player.investigationsMade += 1;
+    const hit = this.cylinder[slot];
+    this.recordInvestigation(player.userId, slot, hit);
+    void this.logAction(player.userId, "investigate", {
+      slot,
+      cost: this.state.investigationCost,
+      bot: true,
+    });
+    void this.persistPrivateInfo(player.userId, slot, hit);
+    this.broadcast("action_result", {
+      userId: player.userId,
+      kind: "investigate",
+      slot,
+      creditsAfter: player.credits,
+    });
+  }
+
+  private botDoRotate(player: RussianPlayerState) {
+    player.credits -= this.state.rotationCost;
+    this.cylinder = shuffleCylinder(this.cylinder);
+    this.state.pointer = 0;
+    this.privateInvestigations.clear();
+    void this.logAction(player.userId, "rotate", {
+      cost: this.state.rotationCost,
+      bot: true,
+    });
+    this.broadcast("action_result", {
+      userId: player.userId,
+      kind: "rotate",
+      creditsAfter: player.credits,
+      pointer: this.state.pointer,
+    });
+    this.broadcast("cylinder_rotated", {});
+  }
+
+  private botDoExchange(player: RussianPlayerState, a: number, b: number) {
+    player.credits -= this.state.bulletExchangeCost;
+    this.cylinder = swapSlots(this.cylinder, a, b);
+    for (const map of this.privateInvestigations.values()) {
+      const aVal = map.get(a);
+      const bVal = map.get(b);
+      const aKnown = map.has(a);
+      const bKnown = map.has(b);
+      if (aKnown) map.delete(a);
+      if (bKnown) map.delete(b);
+      if (aKnown && aVal !== undefined) map.set(b, aVal);
+      if (bKnown && bVal !== undefined) map.set(a, bVal);
+    }
+    void this.logAction(player.userId, "exchange", {
+      a,
+      b,
+      cost: this.state.bulletExchangeCost,
+      bot: true,
+    });
+    this.broadcast("action_result", {
+      userId: player.userId,
+      kind: "exchange",
+      a,
+      b,
+      creditsAfter: player.credits,
+    });
   }
 
   private botTrigger(uid: string) {
@@ -394,11 +512,16 @@ export class RussianRoom extends Room<RussianState> {
     if (!shooter || !shooter.alive) return;
     if (shooter.sessionIndex !== this.state.currentPlayerIndex) return;
 
+    const myKnown = this.privateInvestigations.get(uid) ?? new Map<number, boolean>();
+    const pointer = this.state.pointer;
+    const pointerKnown = myKnown.get(pointer);
+
     let target: RussianPlayerState | null = null;
-    if (shooter.credits < 5) {
-      // 자기 자신 (생존 동정)
+    if (pointerKnown === false) {
+      // 안전함을 알고 있음 → 자신에게 쏴서 안전 pass
       target = shooter;
     } else {
+      // 알 수 없거나 위험 → 다른 생존자에게
       const others: RussianPlayerState[] = [];
       this.state.players.forEach((p) => {
         if (p.alive && p.userId !== uid) others.push(p);
@@ -408,6 +531,16 @@ export class RussianRoom extends Room<RussianState> {
     }
 
     this.applyTrigger(shooter, target, true);
+  }
+
+  /** 자/타 공용: 플레이어 investigate 결과 캐시. */
+  private recordInvestigation(userId: string, slot: number, hit: boolean) {
+    let m = this.privateInvestigations.get(userId);
+    if (!m) {
+      m = new Map<number, boolean>();
+      this.privateInvestigations.set(userId, m);
+    }
+    m.set(slot, hit);
   }
 
   private finishTurn() {
@@ -484,6 +617,7 @@ export class RussianRoom extends Room<RussianState> {
     player.investigationsMade += 1;
 
     const hit = this.cylinder[slot];
+    this.recordInvestigation(player.userId, slot, hit);
     void this.logAction(player.userId, "investigate", {
       slot,
       cost: this.state.investigationCost,
@@ -525,6 +659,7 @@ export class RussianRoom extends Room<RussianState> {
     player.credits -= this.state.rotationCost;
     this.cylinder = shuffleCylinder(this.cylinder);
     this.state.pointer = 0;
+    this.privateInvestigations.clear(); // rotate 는 전체 셔플이라 조사 정보 무효화
 
     void this.logAction(player.userId, "rotate", {
       cost: this.state.rotationCost,
@@ -561,6 +696,17 @@ export class RussianRoom extends Room<RussianState> {
     }
     player.credits -= this.state.bulletExchangeCost;
     this.cylinder = swapSlots(this.cylinder, parsed.a, parsed.b);
+    // 각 플레이어가 알고 있던 a/b 조사 결과를 서로 swap.
+    for (const map of this.privateInvestigations.values()) {
+      const aKnown = map.has(parsed.a);
+      const bKnown = map.has(parsed.b);
+      const aVal = map.get(parsed.a);
+      const bVal = map.get(parsed.b);
+      if (aKnown) map.delete(parsed.a);
+      if (bKnown) map.delete(parsed.b);
+      if (aKnown && aVal !== undefined) map.set(parsed.b, aVal);
+      if (bKnown && bVal !== undefined) map.set(parsed.a, bVal);
+    }
 
     void this.logAction(player.userId, "exchange", {
       a: parsed.a,
@@ -637,6 +783,7 @@ export class RussianRoom extends Room<RussianState> {
     // 모든 칸 다 돌면 자동 셔플
     if (this.state.pointer === 0) {
       this.cylinder = shuffleCylinder(this.cylinder);
+      this.privateInvestigations.clear();
     }
 
     const resultPayload = {

@@ -919,69 +919,144 @@ export class PointOmokRoom extends Room<OmokState> {
     }
   }
 
-  /** 봇 heuristic: 보드에서 3연속 빈 셀을 가로/세로/대각선으로 스캔. */
-  private botPickPositions(): Coord[] | null {
+  /**
+   * 봇 heuristic (고수 수준):
+   *   - 보드에서 3연속 빈 셀을 가로/세로/대각선으로 전체 스캔.
+   *   - 각 라인마다 "자기 돌이 라인의 3칸 근처(2칸 이내)에 얼마나 있는지" 점수.
+   *   - 점수 desc → 랜덤 타이브레이크로 고른다. (오목 완성 potential 극대화)
+   *   - 실패 시 폴백: 기존 랜덤 스캔 결과.
+   */
+  private botPickPositions(chooserUserId?: string): Coord[] | null {
     const size = this.rules.board_size;
     const k = this.rules.positions_per_round;
+    const myId = chooserUserId ?? this.state.chooserUserId;
     const dirs: Array<[number, number]> = [
       [0, 1],
       [1, 0],
       [1, 1],
       [1, -1],
     ];
-    const starts: Coord[] = [];
+
+    type Line = { line: Coord[]; score: number };
+    const scored: Line[] = [];
+
     for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) starts.push({ r, c });
-    }
-    // 무작위 셔플
-    for (let i = starts.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [starts[i], starts[j]] = [starts[j], starts[i]];
-    }
-    for (const s of starts) {
-      for (const [dr, dc] of dirs) {
-        const line: Coord[] = [];
-        let ok = true;
-        for (let i = 0; i < k; i++) {
-          const rr = s.r + dr * i;
-          const cc = s.c + dc * i;
-          if (rr < 0 || rr >= size || cc < 0 || cc >= size) {
-            ok = false;
-            break;
+      for (let c = 0; c < size; c++) {
+        for (const [dr, dc] of dirs) {
+          const line: Coord[] = [];
+          let ok = true;
+          for (let i = 0; i < k; i++) {
+            const rr = r + dr * i;
+            const cc = c + dc * i;
+            if (rr < 0 || rr >= size || cc < 0 || cc >= size) {
+              ok = false;
+              break;
+            }
+            if (this.board[rr][cc] !== null) {
+              ok = false;
+              break;
+            }
+            line.push({ r: rr, c: cc });
           }
-          if (this.board[rr][cc] !== null) {
-            ok = false;
-            break;
+          if (!ok) continue;
+
+          // 점수: 라인 3칸의 2칸 반경 안에 자기 돌이 몇 개 있는가.
+          let myNearby = 0;
+          for (const p of line) {
+            for (let dr2 = -2; dr2 <= 2; dr2++) {
+              for (let dc2 = -2; dc2 <= 2; dc2++) {
+                if (dr2 === 0 && dc2 === 0) continue;
+                const rr = p.r + dr2;
+                const cc = p.c + dc2;
+                if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
+                if (this.board[rr][cc] === myId) myNearby += 1;
+              }
+            }
           }
-          line.push({ r: rr, c: cc });
+          scored.push({ line, score: myNearby });
         }
-        if (ok) return line;
       }
     }
-    return null;
+
+    if (scored.length === 0) return null;
+
+    // 최고 점수 묶음에서 랜덤 선택.
+    scored.sort((a, b) => b.score - a.score);
+    const topScore = scored[0].score;
+    const top = scored.filter((s) => s.score === topScore);
+    return top[Math.floor(Math.random() * top.length)].line;
   }
 
-  /** 봇 bid: 각 위치에 (남은포인트 / 3) ± noise. 최소선 보장. */
+  /**
+   * 봇 bid (고수 수준):
+   *   - 3위치 각각에 대해 "봇이 그 칸을 차지하면 5목에 얼마나 가까워지는가" 점수화.
+   *     (4방향 × 각 방향 4칸 이내 자기 돌 수를 더함)
+   *   - 랭킹: 최고 가치 60%, 2위 30%, 3위 min_bid.
+   *   - 남은 포인트를 효율적으로 집중 투자.
+   */
   private botSubmitBid(userId: string) {
     const k = this.rules.positions_per_round;
     const minBid = this.rules.min_bid_per_position;
     const available = this.pointsByUser.get(userId) ?? 0;
     if (!canBidThisRound(available, k, minBid)) return;
-    const amounts: number[] = [];
-    let remaining = available;
-    for (let i = 0; i < k; i++) {
-      const slotsLeft = k - i;
-      const minReserve = (slotsLeft - 1) * minBid;
-      const maxAllowed = Math.max(minBid, remaining - minReserve);
-      const base = Math.floor(remaining / slotsLeft);
-      // ± 20% noise
-      const noise = Math.floor(base * 0.4 * (Math.random() - 0.5));
-      let bid = base + noise;
-      if (bid < minBid) bid = minBid;
-      if (bid > maxAllowed) bid = maxAllowed;
-      amounts.push(bid);
-      remaining -= bid;
+
+    const positions = this.state.currentPositions
+      .toArray()
+      .map((c) => ({ r: c.r, c: c.c }));
+    const size = this.rules.board_size;
+
+    // 각 위치의 "5목 potential" 점수.
+    const dirs: Array<[number, number]> = [
+      [0, 1],
+      [1, 0],
+      [1, 1],
+      [1, -1],
+    ];
+    const scores: number[] = positions.map((pos) => {
+      let total = 0;
+      for (const [dr, dc] of dirs) {
+        for (const sign of [-1, 1]) {
+          for (let step = 1; step <= 4; step++) {
+            const rr = pos.r + dr * step * sign;
+            const cc = pos.c + dc * step * sign;
+            if (rr < 0 || rr >= size || cc < 0 || cc >= size) break;
+            const cell = this.board[rr][cc];
+            if (cell === userId) total += 1;
+            else if (cell !== null) break; // 상대 돌 만나면 그쪽 방향은 블록.
+          }
+        }
+      }
+      return total;
+    });
+
+    // 랭킹 index (score desc, tie → index asc).
+    const order = positions.map((_, i) => i);
+    order.sort((a, b) => scores[b] - scores[a] || a - b);
+
+    const amounts: number[] = Array<number>(k).fill(minBid);
+    // 전부 min_bid 로 먼저 예약한 상태에서 추가 분배 가능한 예산.
+    const budgetAbove = available - minBid * k;
+    if (budgetAbove > 0 && k >= 1) {
+      // 60% / 30% / (0+min) 분배. k 가 3 인 기본 룰 가정이지만 일반화.
+      const ratios = k === 1 ? [1] : k === 2 ? [0.6, 0.3] : [0.6, 0.3, 0];
+      // ratios 합이 1 이하. 나머지는 min_bid 로 남음.
+      let left = budgetAbove;
+      for (let rankIdx = 0; rankIdx < k; rankIdx++) {
+        const posIdx = order[rankIdx];
+        const ratio = ratios[rankIdx] ?? 0;
+        if (ratio <= 0 || rankIdx === k - 1) continue;
+        let add = Math.floor(budgetAbove * ratio);
+        if (add > left) add = left;
+        amounts[posIdx] = minBid + add;
+        left -= add;
+      }
+      // 나머지 left 는 1위에게 몰아줌 (예산 낭비 방지).
+      if (left > 0) {
+        const bestIdx = order[0];
+        amounts[bestIdx] += left;
+      }
     }
+
     const v = validateBid(amounts, k, minBid, available);
     if (!v.ok) {
       // fallback: 전부 최소값

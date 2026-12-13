@@ -23,7 +23,7 @@ import {
 } from "./rules/blocks";
 import { matchesTarget } from "./rules/evaluate";
 import { DIFFICULTY_SPECS, generatePuzzle } from "./rules/puzzle";
-import { solvePuzzle } from "./rules/solver";
+import { solvePuzzle, type SolverStep } from "./rules/solver";
 import {
   isBiddingDone,
   selectChallenger,
@@ -73,6 +73,10 @@ export class TowerRoom extends Room<TowerState> {
   private bidSeqCounter = 0;
   private phaseTimer?: Delayed;
   private seedBase = 0;
+  /** 현재 라운드 솔버의 최소-이동 경로. 봇이 챌린지 수행 시 이 경로를 그대로 재생. */
+  private currentSolverPath: SolverStep[] = [];
+  /** 챌린지 중 현재까지 재생한 solver step index. */
+  private botReplayCursor = 0;
 
   async onCreate(options: CreateOptions) {
     if (!options?.gameId) throw new Error("gameId is required");
@@ -302,7 +306,9 @@ export class TowerRoom extends Room<TowerState> {
 
     // 문제 생성 + 솔버
     const spec = DIFFICULTY_SPECS[this.rules.difficulty];
-    let puzzleWithSolve: { puzzle: ReturnType<typeof generatePuzzle>; solve: number } | null = null;
+    let puzzleWithSolve:
+      | { puzzle: ReturnType<typeof generatePuzzle>; solve: number; path: SolverStep[] }
+      | null = null;
     for (let i = 0; i < 20; i++) {
       const seed = this.seedBase + this.state.round * 1000 + i;
       const p = generatePuzzle({ seed, spec });
@@ -313,7 +319,7 @@ export class TowerRoom extends Room<TowerState> {
         target: p.target,
       });
       if (s === null) continue;
-      puzzleWithSolve = { puzzle: p, solve: s.optimalMoves };
+      puzzleWithSolve = { puzzle: p, solve: s.optimalMoves, path: s.path };
       break;
     }
     if (!puzzleWithSolve || !puzzleWithSolve.puzzle) {
@@ -321,8 +327,12 @@ export class TowerRoom extends Room<TowerState> {
       void this.endGame();
       return;
     }
-    const { puzzle, solve } = puzzleWithSolve;
-    console.log(`[tower:${this.roomId}] puzzle ready — target=${puzzle!.target} optimal=${solve}`);
+    const { puzzle, solve, path } = puzzleWithSolve;
+    this.currentSolverPath = path;
+    this.botReplayCursor = 0;
+    console.log(
+      `[tower:${this.roomId}] puzzle ready — target=${puzzle!.target} optimal=${solve} pathLen=${path.length}`,
+    );
 
     this.currentBlocks = puzzle!.blocks;
     this.currentBoard = makeBoard(puzzle!.blocks, puzzle!.initialPlacement);
@@ -391,6 +401,7 @@ export class TowerRoom extends Room<TowerState> {
     this.state.phase = "challenge";
     const deadline = Date.now() + this.rules.challengeSeconds * 1000;
     this.state.phaseDeadline = deadline;
+    this.botReplayCursor = 0;
     this.broadcast("challenge_started", {
       challengerId: this.state.challengerId,
       bid: this.state.challengerBid,
@@ -794,46 +805,48 @@ export class TowerRoom extends Room<TowerState> {
     }
   }
 
-  /** 봇 비딩 heuristic: 60% 확률로 optimal+1 bid, 40% 확률로 pass. */
+  /**
+   * 봇 비딩 heuristic — 고수 수준:
+   *   - optimal 값을 "컨닝"해서 정확히 `optimal` 로 선언 (가장 타이트한 합법 bid).
+   *   - 이미 누군가가 optimal 이하 bid 한 경우 (불가능한 과소 선언)엔 pass.
+   *   - 경로 캐시가 없는 극히 드문 경우에는 optimal+1 로 보수적 선언.
+   *   - 팀 룸이면 chalenger 선정에서 seq 선두 우선이라 빠르게 bid 하면 승률↑.
+   */
   private botBid(userId: string) {
     if (this.state.phase !== "bidding") return;
     const p = this.state.players.get(userId);
     if (!p || p.passedThisRound || p.currentBid > 0) return;
 
-    // 현재 최저 선언 확인 - 봇은 그보다 1 낮게 선언 시도
-    const passed = new Set<string>();
-    for (const uid of this.playerOrderSeats) {
-      const pp = this.state.players.get(uid);
-      if (pp?.passedThisRound) passed.add(uid);
-    }
+    const optimal = this.state.optimalMoves;
     const existingBids = this.roundBids.map((b) => b.value);
     const curMin = existingBids.length > 0 ? Math.min(...existingBids) : null;
-    const optimal = this.state.optimalMoves;
-    let target: number | null = optimal + 1;
-    if (curMin !== null) {
-      if (curMin <= optimal) {
-        // 하한 도달 — pass
-        target = null;
-      } else {
-        target = Math.max(optimal, curMin - 1);
-        // 최적값 미만은 금지. optimal 이 바로 아래이면 그 값 시도 (ties OK — seq 선두 우선)
-        if (target < optimal) target = null;
-      }
-    }
 
-    if (target === null || Math.random() > 0.6) {
-      // pass
+    // 캐시된 solver path 가 있으면 100% 성공 가능 → optimal 로 선언.
+    // 없으면 보수적으로 optimal+1.
+    const haveCachedPath = this.currentSolverPath.length === optimal && optimal > 0;
+    const canReplay = haveCachedPath || optimal === 0;
+    const desired = canReplay ? optimal : Math.min(optimal + 1, this.state.maxBid);
+
+    // 이미 누군가가 desired 이하로 선언했다면 → 이길 수 없으므로 pass.
+    if (curMin !== null && curMin <= desired) {
       p.passedThisRound = true;
       this.broadcast("pass_placed", { userId });
       this.checkBiddingDone();
       return;
     }
 
-    // bid 시도
+    // desired 가 optimal 미만이거나 maxBid 초과면 pass.
+    if (desired < optimal || desired > this.state.maxBid) {
+      p.passedThisRound = true;
+      this.broadcast("pass_placed", { userId });
+      this.checkBiddingDone();
+      return;
+    }
+
     const seq = ++this.bidSeqCounter;
-    this.roundBids.push({ userId, value: target, seq });
-    p.currentBid = target;
-    this.broadcast("bid_placed", { userId, value: target, seq });
+    this.roundBids.push({ userId, value: desired, seq });
+    p.currentBid = desired;
+    this.broadcast("bid_placed", { userId, value: desired, seq });
 
     void getServiceClient()
       .from("tower_equation_bids")
@@ -841,7 +854,7 @@ export class TowerRoom extends Room<TowerState> {
         session_id: this.state.sessionId,
         round: this.state.round,
         user_id: userId,
-        bid: target,
+        bid: desired,
         seq,
       })
       .then(({ error }) => {
@@ -852,67 +865,109 @@ export class TowerRoom extends Room<TowerState> {
   }
 
   /**
-   * 봇 챌린지: move 를 bid-1 회까지 랜덤으로 시도하고, 2회마다 submit 시도.
-   * 유효한 수식 못 찾으면 bid 소모 후 가장 target 에 가까운 타워 submit.
+   * 봇 챌린지 — 고수 수준:
+   *   - 캐시된 solver path 를 순서대로 재생 (move/flip).
+   *   - 마지막 step 재생 후 정답 타워를 찾아 submit.
+   *   - path 가 비어있으면 이미 정답 상태 → 바로 submit.
+   *   - 캐시 손실 등 edge case fallback: 랜덤 move + best tower submit.
    */
   private botChallengeStep(userId: string) {
     if (this.state.phase !== "challenge") return;
     if (this.state.challengerId !== userId) return;
     if (!this.currentBoard) return;
 
-    const bid = this.state.challengerBid;
-    const used = this.state.movesUsed;
+    const path = this.currentSolverPath;
+    const cursor = this.botReplayCursor;
 
-    // 2회 이동마다 혹은 bid-1 도달 시 submit 시도
-    const shouldSubmit = used > 0 && (used % 2 === 0 || used >= bid - 1);
-
-    if (shouldSubmit) {
+    // 모든 solver step 재생 완료 → 정답 타워 찾아서 제출
+    if (cursor >= path.length) {
       const best = this.pickBestTower();
-      if (best !== null && best.exactMatch) {
+      if (best?.exactMatch) {
         this.botSubmit(userId, best.tower);
-        return;
+      } else {
+        // path 실행했는데 exactMatch 가 없다 — fallback: 가장 그럴듯한 타워 제출 (fail → 상대 승)
+        this.botSubmit(userId, best?.tower ?? 0);
       }
-      // 마지막 턴이면 그래도 제출
-      if (used >= bid - 1) {
-        if (best) {
-          this.botSubmit(userId, best.tower);
-        } else {
-          this.botSubmit(userId, 0);
-        }
-        return;
-      }
-    }
-
-    // 다음 move 시도
-    if (used >= bid) {
-      // bid 초과 금지 — 제출
-      const best = this.pickBestTower();
-      this.botSubmit(userId, best?.tower ?? 0);
       return;
     }
 
-    const move = this.pickRandomLegalMove();
-    if (!move) {
-      // 움직일 수 없음 → 즉시 제출
-      const best = this.pickBestTower();
-      this.botSubmit(userId, best?.tower ?? 0);
-      return;
-    }
+    const step = path[cursor];
+    this.botReplayCursor += 1;
 
-    // 직접 보드/상태 갱신 (handleMove 재사용은 client 필요)
-    this.currentBoard = applyMove(this.currentBoard, move.from, move.to);
-    this.syncTowersToState();
-    this.state.movesUsed += 1;
-    this.broadcast("move_applied", { userId, from: move.from, to: move.to, movesUsed: this.state.movesUsed });
-    this.logMove(userId, "move", { from: move.from, to: move.to });
+    if (step.kind === "move") {
+      if (!canMove(this.currentBoard, step.from, step.to)) {
+        // 캐시 손상 fallback
+        this.botFallbackChallenge(userId);
+        return;
+      }
+      this.currentBoard = applyMove(this.currentBoard, step.from, step.to);
+      this.syncTowersToState();
+      this.state.movesUsed += 1;
+      this.broadcast("move_applied", {
+        userId,
+        from: step.from,
+        to: step.to,
+        movesUsed: this.state.movesUsed,
+      });
+      this.logMove(userId, "move", { from: step.from, to: step.to });
+    } else {
+      if (!canFlip(this.currentBoard, step.coords)) {
+        this.botFallbackChallenge(userId);
+        return;
+      }
+      this.currentBoard = applyFlip(this.currentBoard, step.coords);
+      this.syncTowersToState();
+      this.state.movesUsed += 1;
+      this.broadcast("flip_applied", {
+        userId,
+        coords: step.coords,
+        movesUsed: this.state.movesUsed,
+      });
+      this.logMove(userId, "flip", { coords: step.coords });
+    }
 
     if (this.state.movesUsed > this.state.challengerBid) {
       this.resolveChallenge(false, null, "over_bid");
       return;
     }
 
-    // 다음 스텝 스케줄
-    this.clock.setTimeout(() => this.botChallengeStep(userId), botThinkDelay(500, 1200));
+    // 사람같은 리듬 (400~800ms) 으로 다음 step
+    this.clock.setTimeout(() => this.botChallengeStep(userId), botThinkDelay(400, 800));
+  }
+
+  /** solver path 재생에 실패했을 때의 보수적 fallback — 기존 랜덤 로직. */
+  private botFallbackChallenge(userId: string) {
+    if (!this.currentBoard) return;
+    const bid = this.state.challengerBid;
+    const used = this.state.movesUsed;
+    if (used >= bid) {
+      const best = this.pickBestTower();
+      this.botSubmit(userId, best?.tower ?? 0);
+      return;
+    }
+    const move = this.pickRandomLegalMove();
+    if (!move) {
+      const best = this.pickBestTower();
+      this.botSubmit(userId, best?.tower ?? 0);
+      return;
+    }
+    this.currentBoard = applyMove(this.currentBoard, move.from, move.to);
+    this.syncTowersToState();
+    this.state.movesUsed += 1;
+    this.broadcast("move_applied", {
+      userId,
+      from: move.from,
+      to: move.to,
+      movesUsed: this.state.movesUsed,
+    });
+    this.logMove(userId, "move", { from: move.from, to: move.to });
+    if (this.state.movesUsed > this.state.challengerBid) {
+      this.resolveChallenge(false, null, "over_bid");
+      return;
+    }
+    // 즉시 제출 (fallback 상황에서는 더 깊이 가지 않음)
+    const best = this.pickBestTower();
+    this.clock.setTimeout(() => this.botSubmit(userId, best?.tower ?? 0), botThinkDelay(400, 800));
   }
 
   private botSubmit(userId: string, towerIndex: number) {

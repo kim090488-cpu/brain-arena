@@ -208,7 +208,7 @@ export class SniperHoldemRoom extends Room<SniperState> {
     }, botThinkDelay());
   }
 
-  /** 봇 1회 베팅 액션. */
+  /** 봇 1회 베팅 액션 — 고수 heuristic. */
   private performBotBet(userId: string) {
     const player = this.state.players.get(userId);
     if (!player) return;
@@ -217,16 +217,48 @@ export class SniperHoldemRoom extends Room<SniperState> {
       return;
     }
     const toCall = this.state.currentMaxBet - player.currentBet;
-    // 결정: call/check 70%, raise 20%, fold 10%
-    // 단 toCall=0 이면 fold 불가(이득 없음) → check 로 치환
-    const roll = Math.random();
+
+    // 손패 강도 평가 — 서버 전용 데이터로 "치트" 열람.
+    const priv = this.privateCards.get(userId) ?? [];
+    // bet1: 개인 2 + 공개 2 (4장). bet2: 개인 2 + 공개 4 (6장).
+    const visibleCommunity = [...this.state.communityCards];
+    const combined = [...priv, ...visibleCommunity];
+    const hr = evaluateHand(combined);
+    const strongRank = hr.rank; // 0=high_card .. 6=four_of_a_kind
+    const hasPair = strongRank >= 1;
+    const highPair = strongRank === 1 && (hr.tiebreakers[0] ?? 0) >= 7;
+    const threePlus = strongRank >= 3;
+    const monster = strongRank >= 5; // full_house or four
+
     let action: BetAction;
-    if (roll < 0.7) {
-      action = toCall === 0 ? { kind: "check" } : { kind: "call" };
-    } else if (roll < 0.9) {
-      action = { kind: "raise", amount: this.state.minRaise };
+    if (this.state.currentMaxBet === 0) {
+      // 아직 아무도 베팅 안 함
+      if (monster) {
+        action = { kind: "raise", amount: Math.max(this.state.minRaise, 100) };
+      } else if (threePlus || highPair) {
+        action = { kind: "raise", amount: this.state.minRaise };
+      } else {
+        action = { kind: "check" };
+      }
     } else {
-      action = toCall === 0 ? { kind: "check" } : { kind: "fold" };
+      // 누군가 베팅함
+      const chipsRatio = player.chips > 0 ? toCall / player.chips : Infinity;
+      if (monster) {
+        action = { kind: "allin" };
+      } else if (threePlus) {
+        action = { kind: "raise", amount: this.state.minRaise };
+      } else if (hasPair && chipsRatio < 0.3) {
+        action = { kind: "call" };
+      } else if (strongRank === 0 && toCall > 100) {
+        action = { kind: "fold" };
+      } else if (toCall === 0) {
+        action = { kind: "check" };
+      } else if (chipsRatio < 0.15) {
+        // 매우 싼 콜은 bluff catch
+        action = { kind: "call" };
+      } else {
+        action = { kind: "fold" };
+      }
     }
 
     const result = this.applyBet(player, action);
@@ -289,21 +321,45 @@ export class SniperHoldemRoom extends Room<SniperState> {
     }
   }
 
-  /** 봇 저격 선택: 70% skip, 30% 랜덤 대상 + 중간 랭크 예측. */
+  /**
+   * 봇 저격 선택 — 공용 카드 + 베팅 패턴 분석 기반.
+   *   - 폴드했고 공용 카드가 pair / straight-draw 신호가 없으면 skip (낭비 금지).
+   *   - 가장 공격적으로 베팅한 상대를 타겟으로 "최고 가능 족보" 예측.
+   *   - 공용 카드 pair 가 있으면 two_pair / three_of_a_kind / full_house 쪽.
+   */
   private performBotSnipe(userId: string) {
     const player = this.state.players.get(userId);
     if (!player || player.snipeSubmitted) return;
     if (this.state.phase !== "sniping") return;
 
     const active = this.activePlayers().filter((p) => p.userId !== userId);
+    const community = [...this.pendingCommunity];
+    const communitySignal = this.analyzeCommunitySignal(community);
+
     let submission: SnipeSubmission;
-    if (active.length === 0 || Math.random() < 0.7) {
+    if (active.length === 0) {
+      submission = "skip";
+    } else if (!communitySignal.hasSignal) {
+      // 강한 손패 가능성이 낮으면 skip
       submission = "skip";
     } else {
-      const target = active[Math.floor(Math.random() * active.length)];
-      // 중간 랭크 2개: one_pair, two_pair
-      const midRanks: HandRankLabel[] = ["one_pair", "two_pair"];
-      const predicted = midRanks[Math.floor(Math.random() * midRanks.length)];
+      // 가장 raise 많이 한 상대 선택 (totalBetThisHand 최대)
+      const sorted = [...active].sort(
+        (a, b) => b.totalBetThisHand - a.totalBetThisHand,
+      );
+      const target = sorted[0];
+      // 공용 카드 신호 + 타겟 베팅 공격성에 따라 예측 랭크 결정
+      const aggressive = target.totalBetThisHand >= 150;
+      let predicted: HandRankLabel;
+      if (communitySignal.hasTriple) {
+        predicted = aggressive ? "full_house" : "three_of_a_kind";
+      } else if (communitySignal.hasPair) {
+        predicted = aggressive ? "three_of_a_kind" : "two_pair";
+      } else if (communitySignal.hasStraightDraw) {
+        predicted = aggressive ? "straight" : "one_pair";
+      } else {
+        predicted = "one_pair";
+      }
       submission = { target: target.userId, predicted };
     }
     this.snipeSubmissions.set(userId, submission);
@@ -320,6 +376,46 @@ export class SniperHoldemRoom extends Room<SniperState> {
     if (this.snipeSubmissions.size >= this.state.players.size) {
       this.endSniping();
     }
+  }
+
+  /**
+   * 공용 카드의 "강한 손패 가능성" 신호.
+   *   hasPair: 공용 2장 같은 숫자
+   *   hasTriple: 공용 3장 같은 숫자 (풀하우스/포카드 임박)
+   *   hasStraightDraw: 공용 숫자 유니크 4장 중 range 4 이내 연속성
+   *   hasSignal: 위 중 하나라도 true
+   */
+  private analyzeCommunitySignal(community: number[]): {
+    hasPair: boolean;
+    hasTriple: boolean;
+    hasStraightDraw: boolean;
+    hasSignal: boolean;
+  } {
+    const counts = new Map<number, number>();
+    for (const c of community) counts.set(c, (counts.get(c) ?? 0) + 1);
+    let hasPair = false;
+    let hasTriple = false;
+    for (const n of counts.values()) {
+      if (n >= 3) hasTriple = true;
+      else if (n >= 2) hasPair = true;
+    }
+    const uniq = [...new Set(community)].sort((a, b) => a - b);
+    let hasStraightDraw = false;
+    if (uniq.length >= 3) {
+      for (let i = 0; i + 2 < uniq.length; i++) {
+        // 연속 3장이 거리 2 이내면 straight draw 가능
+        if (uniq[i + 2] - uniq[i] <= 3) {
+          hasStraightDraw = true;
+          break;
+        }
+      }
+    }
+    return {
+      hasPair,
+      hasTriple,
+      hasStraightDraw,
+      hasSignal: hasPair || hasTriple || hasStraightDraw,
+    };
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {

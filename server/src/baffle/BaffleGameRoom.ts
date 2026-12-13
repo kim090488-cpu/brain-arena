@@ -13,7 +13,7 @@ import {
   type SymbolId,
 } from "./rules/types";
 import type { RoundContext } from "./rules/context";
-import { applyDeltas, evaluateRound, type SymbolResolution } from "./rules/evaluator";
+import { applyDeltas, evaluateNode, evaluateRound, type SymbolResolution } from "./rules/evaluator";
 import { buildTemplateSet, type RuleTemplate } from "./rules/hints";
 
 type CreateOptions = {
@@ -234,33 +234,81 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
     }
   }
 
-  /** 봇 1회 거래 수행 (랜덤 종목/side/qty, 현금·보유 bust 안 되게 자름). */
+  /**
+   * 봇 1회 거래 수행 — 고수 heuristic.
+   * ruleSet.rules 를 "치트" 모드로 읽어서, 이번 라운드 각 종목의 상승/하락 기대치를 평가.
+   *   - 다음 라운드에 상승 발동 가능성이 큰 종목 → 매수
+   *   - 하락 가능성이 큰 보유 종목 → 매도
+   *   - 라운드 내 round-trip(같은 종목 매수→매도) 금지
+   *   - 현금 20% 버퍼 유지
+   */
   private performBotTrade(userId: string) {
     const player = this.state.players.get(userId);
     if (!player || player.forfeited) return;
     if (this.state.phase !== "trading") return;
-    const symbol = SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)];
-    const symState = this.state.symbols.find((s) => s.symbol === symbol);
+
+    // 이번 라운드 평가용 컨텍스트. 거래/보유는 "현재까지 누적"이므로 B/C/D 유형 평가도 가능.
+    const ctx = this.buildBotEvalContext();
+    const expectations = this.evaluateSymbolExpectations(ctx);
+
+    // 이 라운드에 이 봇이 이미 거래한 종목 — round-trip 방지.
+    const tradedBySideInRound = new Map<SymbolId, "buy" | "sell">();
+    for (const t of this.trades) {
+      if (t.userId !== userId) continue;
+      tradedBySideInRound.set(t.symbol, t.side);
+    }
+
+    // 후보 선정: 기대치의 절대값이 큰 순.
+    const sorted = [...SYMBOLS].sort(
+      (a, b) => Math.abs(expectations[b]) - Math.abs(expectations[a]),
+    );
+
+    let symbol: SymbolId | null = null;
+    let side: "buy" | "sell" | null = null;
+    for (const s of sorted) {
+      const score = expectations[s];
+      const already = tradedBySideInRound.get(s);
+      if (score > 2) {
+        // 상승 기대 → 매수 (단, 같은 라운드에 매도했으면 skip)
+        if (already === "sell") continue;
+        symbol = s;
+        side = "buy";
+        break;
+      }
+      if (score < -2 && (player.holdings.get(s) ?? 0) > 0) {
+        // 하락 기대 + 보유 → 매도
+        if (already === "buy") continue;
+        symbol = s;
+        side = "sell";
+        break;
+      }
+    }
+
+    // 명확한 신호가 없으면 거래 생략 — 고수는 함부로 거래 안 함.
+    if (symbol === null || side === null) return;
+
+    const symState = this.state.symbols.find((ss) => ss.symbol === symbol);
     if (!symState) return;
     const price = symState.price;
     if (price <= 0) return;
 
-    // side 결정: 보유 중이면 50/50, 아니면 매수 선호.
     const holding = player.holdings.get(symbol) ?? 0;
-    const side: "buy" | "sell" =
-      holding > 0 && Math.random() < 0.5 ? "sell" : "buy";
-
-    const desiredQty = 1 + Math.floor(Math.random() * 5); // 1~5
-    let qty = desiredQty;
+    let qty = 0;
     if (side === "buy") {
-      const maxAffordable = Math.floor(player.cash / price);
-      if (maxAffordable < 1) return;
-      qty = Math.min(desiredQty, maxAffordable);
+      // 현금의 30~50%로 매수. 20% 현금 버퍼.
+      const strength = Math.min(0.5, 0.3 + Math.abs(expectations[symbol]) / 100);
+      const cashSpend = Math.floor(player.cash * strength);
+      const maxCashUsable = Math.max(0, player.cash - Math.floor(player.cash * 0.2));
+      const spend = Math.min(cashSpend, maxCashUsable);
+      qty = Math.floor(spend / price);
+      if (qty < 1) return;
     } else {
-      if (holding < 1) return;
-      qty = Math.min(desiredQty, holding);
+      // 매도: 보유의 50~100% (하락 기대 강할수록 많이)
+      const sellFrac = Math.min(1, 0.5 + Math.abs(expectations[symbol]) / 100);
+      qty = Math.max(1, Math.floor(holding * sellFrac));
+      qty = Math.min(qty, holding);
+      if (qty < 1) return;
     }
-    if (qty < 1) return;
 
     const total = price * qty;
     if (side === "buy") {
@@ -294,6 +342,62 @@ export class BaffleGameRoom extends Room<BaffleGameState> {
           );
         }
       });
+  }
+
+  /**
+   * 봇 전용 평가 컨텍스트 — 현재 라운드가 "종료되었다고 가정"했을 때의 RoundContext.
+   * 완벽히 재구성하기는 어렵지만 (라운드가 아직 끝나지 않아 volume·held 도 중간값),
+   * 평가의 "경향성"을 포착하는 용도.
+   */
+  private buildBotEvalContext(): RoundContext {
+    const startingPrices = {} as Record<SymbolId, number>;
+    for (const s of this.state.symbols) startingPrices[s.symbol as SymbolId] = s.price;
+
+    const volume = emptyVolume();
+    for (const t of this.trades) {
+      const v = volume[t.symbol];
+      if (t.side === "buy") v.buy += t.qty;
+      else v.sell += t.qty;
+      v.total += t.qty;
+    }
+
+    const totalHeld = emptyHeld();
+    const playerHoldings: Array<Record<SymbolId, number>> = [];
+    this.state.players.forEach((p) => {
+      const ph = {} as Record<SymbolId, number>;
+      for (const s of SYMBOLS) {
+        const q = p.holdings.get(s) ?? 0;
+        ph[s] = q;
+        totalHeld[s] += q;
+      }
+      playerHoldings.push(ph);
+    });
+
+    return {
+      round: this.state.round,
+      startingPrices,
+      prevStartingPrices: this.prevStartingPrices,
+      prevDeltas: this.prevDeltas,
+      volume,
+      prevVolume: this.prevVolume,
+      totalHeld,
+      prevTotalHeld: this.prevTotalHeld,
+      playerHoldings,
+    };
+  }
+
+  /**
+   * 각 종목별 기대 변동률(%). ruleSet.rules 를 ctx 로 평가해 조건이 이미 참이면 그 deltaPct 를 합산.
+   * 하락 규칙 deltaPct 는 음수로 저장되어 있어 자연스럽게 상쇄된다.
+   */
+  private evaluateSymbolExpectations(ctx: RoundContext): Record<SymbolId, number> {
+    const expectations = {} as Record<SymbolId, number>;
+    for (const s of SYMBOLS) expectations[s] = 0;
+    for (const rule of this.ruleSet.rules) {
+      if (!evaluateNode(rule.node, ctx)) continue;
+      expectations[rule.target] += rule.deltaPct;
+    }
+    return expectations;
   }
 
   async onAuth(_client: Client, options: JoinOptions): Promise<VerifiedUser> {

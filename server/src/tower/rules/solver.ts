@@ -19,6 +19,7 @@ import {
   applyMove,
   type Block,
   type BoardState,
+  type Coord,
   makeBoard,
 } from "./blocks";
 import { evaluateFormula } from "./evaluate";
@@ -27,9 +28,16 @@ const MAX_STATES = 50_000;
 const MAX_DEPTH = 15;
 const MAX_FLIP_LEN = 3;
 
+/** solver 가 BFS 로 복원 가능한 단일 전이. */
+export type SolverStep =
+  | { kind: "move"; from: number; to: number }
+  | { kind: "flip"; coords: Coord[] };
+
 export type SolverResult = {
   optimalMoves: number;
   statesExplored: number;
+  /** 시작 상태에서 goal 상태까지의 최소 전이 시퀀스. 0-move 이면 빈 배열. */
+  path: SolverStep[];
 };
 
 export type SolveInput = {
@@ -43,43 +51,72 @@ export function solvePuzzle(input: SolveInput): SolverResult | null {
 
   // 이미 정답 상태?
   if (isGoal(initial, input.blocks, input.target)) {
-    return { optimalMoves: 0, statesExplored: 1 };
+    return { optimalMoves: 0, statesExplored: 1, path: [] };
   }
 
   const key0 = serialize(initial);
   const visited = new Set<string>();
   visited.add(key0);
-  const queue: Array<{ state: BoardState; depth: number }> = [
-    { state: initial, depth: 0 },
+  // parent 맵: key → {prevKey, step}  (경로 복원용)
+  const parent = new Map<string, { prevKey: string; step: SolverStep }>();
+  const queue: Array<{ state: BoardState; key: string; depth: number }> = [
+    { state: initial, key: key0, depth: 0 },
   ];
 
   while (queue.length > 0) {
-    const { state, depth } = queue.shift()!;
+    const { state, key: curKey, depth } = queue.shift()!;
     if (depth >= MAX_DEPTH) continue;
 
-    for (const next of enumerateMoves(state)) {
+    for (const { next, step } of enumerateMoves(state)) {
       const k = serialize(next);
       if (visited.has(k)) continue;
       visited.add(k);
+      parent.set(k, { prevKey: curKey, step });
       if (isGoal(next, input.blocks, input.target)) {
-        return { optimalMoves: depth + 1, statesExplored: visited.size };
+        return {
+          optimalMoves: depth + 1,
+          statesExplored: visited.size,
+          path: reconstructPath(parent, key0, k),
+        };
       }
       if (visited.size > MAX_STATES) return null;
-      queue.push({ state: next, depth: depth + 1 });
+      queue.push({ state: next, key: k, depth: depth + 1 });
     }
 
-    for (const next of enumerateFlips(state)) {
+    for (const { next, step } of enumerateFlips(state)) {
       const k = serialize(next);
       if (visited.has(k)) continue;
       visited.add(k);
+      parent.set(k, { prevKey: curKey, step });
       if (isGoal(next, input.blocks, input.target)) {
-        return { optimalMoves: depth + 1, statesExplored: visited.size };
+        return {
+          optimalMoves: depth + 1,
+          statesExplored: visited.size,
+          path: reconstructPath(parent, key0, k),
+        };
       }
       if (visited.size > MAX_STATES) return null;
-      queue.push({ state: next, depth: depth + 1 });
+      queue.push({ state: next, key: k, depth: depth + 1 });
     }
   }
   return null;
+}
+
+function reconstructPath(
+  parent: Map<string, { prevKey: string; step: SolverStep }>,
+  startKey: string,
+  goalKey: string,
+): SolverStep[] {
+  const out: SolverStep[] = [];
+  let cur = goalKey;
+  while (cur !== startKey) {
+    const entry = parent.get(cur);
+    if (!entry) break;
+    out.push(entry.step);
+    cur = entry.prevKey;
+  }
+  out.reverse();
+  return out;
 }
 
 function isGoal(state: BoardState, blocks: Block[], target: number): boolean {
@@ -97,28 +134,32 @@ function serialize(state: BoardState): string {
   return state.towers.map((t) => t.join(",")).join("|");
 }
 
-function* enumerateMoves(state: BoardState): Generator<BoardState> {
+function* enumerateMoves(
+  state: BoardState,
+): Generator<{ next: BoardState; step: SolverStep }> {
   const n = state.towers.length;
   for (let from = 0; from < n; from++) {
     if (state.towers[from].length === 0) continue;
     for (let to = 0; to < n; to++) {
       if (from === to) continue;
-      yield applyMove(state, from, to);
+      yield { next: applyMove(state, from, to), step: { kind: "move", from, to } };
     }
   }
 }
 
-function* enumerateFlips(state: BoardState): Generator<BoardState> {
+function* enumerateFlips(
+  state: BoardState,
+): Generator<{ next: BoardState; step: SolverStep }> {
   // 한 타워 내 연속 구간 (길이 2~MAX_FLIP_LEN)
   for (let tw = 0; tw < state.towers.length; tw++) {
     const n = state.towers[tw].length;
     for (let start = 0; start < n; start++) {
       for (let len = 2; len <= Math.min(MAX_FLIP_LEN, n - start); len++) {
-        const coords = [];
+        const coords: Coord[] = [];
         for (let k = 0; k < len; k++) {
           coords.push({ tower: tw, index: start + k });
         }
-        yield applyFlip(state, coords);
+        yield { next: applyFlip(state, coords), step: { kind: "flip", coords } };
       }
     }
   }

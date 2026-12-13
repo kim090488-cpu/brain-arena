@@ -407,16 +407,16 @@ export class PixelNumberRoom extends Room<PixelNumberState> {
   }
 
   /**
-   * 각 봇에게 이 target 에 대한 buzz 시도 스케줄.
-   * 1~3초 뒤 buzz 시도. 승리하면 0.5~1.5초 뒤 submit(랜덤 카드 1~4장).
-   * 사람에게 buzz 우선 기회를 주기 위해 지연이 길다.
+   * 각 봇에게 이 target 에 대한 buzz 시도 스케줄 (고수 수준).
+   * 300~1200ms 뒤 buzz 시도 — 사람도 더 빠르면 선점 가능.
+   * 서버 메모리의 puzzle.solutions 를 참조해 정답을 "알고" 있음.
    */
   private scheduleBotsForTarget(targetIdx: number) {
     const round = this.state.currentRound;
     this.state.players.forEach((p) => {
       if (!isBotUserId(p.userId)) return;
       const botId = p.userId;
-      const delay = 1000 + Math.floor(Math.random() * 2000);
+      const delay = 300 + Math.floor(Math.random() * 900);
       this.clock.setTimeout(() => {
         if (this.state.phase !== "playing") return;
         if (this.state.currentRound !== round) return;
@@ -464,15 +464,29 @@ export class PixelNumberRoom extends Room<PixelNumberState> {
     if (!player) return;
     const cardCount = this.state.cards.length;
     if (cardCount === 0) return;
-    // 랜덤 1~4장 subset
-    const k = 1 + Math.floor(Math.random() * Math.min(4, cardCount));
-    const ids: number[] = [];
-    const pool = Array.from({ length: cardCount }, (_, i) => i);
-    for (let i = pool.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
+
+    // 고수: 85% 정답(solutions[round][target] 중 랜덤), 15% 오답(랜덤 1~4장) 실수.
+    const roundIdx = this.state.currentRound - 1;
+    const solutionsForTarget = this.puzzle.solutions?.[roundIdx]?.[targetIdx];
+    const haveSolution = Array.isArray(solutionsForTarget) && solutionsForTarget.length > 0;
+    const pickCorrect = haveSolution && Math.random() < 0.85;
+    let ids: number[];
+    if (pickCorrect) {
+      const sol = solutionsForTarget![
+        Math.floor(Math.random() * solutionsForTarget!.length)
+      ];
+      ids = [...sol];
+    } else {
+      // 실수 시뮬: 랜덤 1~4장
+      const k = 1 + Math.floor(Math.random() * Math.min(4, cardCount));
+      ids = [];
+      const pool = Array.from({ length: cardCount }, (_, i) => i);
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      for (let i = 0; i < k; i++) ids.push(pool[i]);
     }
-    for (let i = 0; i < k; i++) ids.push(pool[i]);
 
     const correct = verifyAnswer(this.puzzle, this.state.currentRound - 1, targetIdx, ids);
     const t = this.state.currentTargets[targetIdx];

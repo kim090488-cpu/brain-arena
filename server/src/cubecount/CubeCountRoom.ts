@@ -287,27 +287,29 @@ export class CubeCountRoom extends Room<CubeCountState> {
   }
 
   /**
-   * 각 봇에게 이 스테이지에 1회 guess 시도 스케줄.
-   * 70% 정답, 30% 오답(정답 ±1~5). 지연 3~8초.
+   * 각 봇에게 이 스테이지에 1회 guess 시도 스케줄 (고수 수준).
+   * 95% 정답 / 5% 소폭 오답(±1). 지연 2~6초 → 빠른 사람은 여전히 선승 가능.
+   * 서버 메모리의 correctAnswer 에 직접 접근 (공정성 확인은 봇 봇만 해당).
    */
   private scheduleBotsForStage(stage: number) {
     this.state.players.forEach((p) => {
       if (!isBotUserId(p.userId)) return;
       const botId = p.userId;
-      const delay = 3000 + Math.floor(Math.random() * 5000);
+      const delay = 2000 + Math.floor(Math.random() * 4000);
       this.clock.setTimeout(() => {
         if (this.state.phase !== "playing") return;
         if (this.state.stage !== stage) return;
         const player = this.state.players.get(botId);
         if (!player) return;
         if (player.lockUntil > Date.now()) return;
-        const correct = Math.random() < 0.7;
+        // 고수: 95% 정답, 5% 단순 실수(±1).
+        const correct = Math.random() < 0.95;
         let value: number;
         if (correct) {
           value = this.correctAnswer;
         } else {
-          const delta = (Math.floor(Math.random() * 5) + 1) * (Math.random() < 0.5 ? -1 : 1);
-          value = Math.max(0, this.correctAnswer + delta);
+          const slip = Math.random() < 0.5 ? -1 : 1;
+          value = Math.max(0, this.correctAnswer + slip);
         }
         this.botGuess(botId, value);
       }, delay);

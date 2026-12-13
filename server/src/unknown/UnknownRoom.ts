@@ -643,7 +643,7 @@ export class UnknownRoom extends Room<UnknownState> {
         : free[0];
       this.resolveExileChoice(userId, dest);
     });
-    // 봇이면 생각 시간 후 첫 후보 선택
+    // 봇이면 생각 시간 후 — 골에서 가장 가까운 셀로 추방 (손해 최소화)
     if (isBotUserId(userId) && free.length > 0) {
       this.clock.setTimeout(() => {
         if (
@@ -651,7 +651,8 @@ export class UnknownRoom extends Room<UnknownState> {
           this.state.pendingChoicePlayerId !== userId
         )
           return;
-        this.resolveExileChoice(userId, free[0]);
+        const dest = this.pickBestExileForSelf(free);
+        this.resolveExileChoice(userId, dest);
       }, botThinkDelay());
     }
   }
@@ -681,7 +682,10 @@ export class UnknownRoom extends Room<UnknownState> {
           this.state.pendingChoicePlayerId !== userId
         )
           return;
-        this.resolveColorChoice(userId, candidates[0]);
+        // 흰색 회피 (룰 1), 그 외에는 첫 후보.
+        const nonWhite = candidates.filter((c) => c !== "white");
+        const pick = nonWhite.length > 0 ? nonWhite[0] : candidates[0];
+        this.resolveColorChoice(userId, pick);
       }, botThinkDelay());
     }
   }
@@ -711,9 +715,47 @@ export class UnknownRoom extends Room<UnknownState> {
           this.state.pendingChoicePlayerId !== userId
         )
           return;
-        this.resolveMoveOtherChoice(userId, targets[0]);
+        // 골에 가장 가까운 상대를 "밀어내" 방해 (골 반대 방향으로 밀리므로 우리에게 유리)
+        const best = this.pickClosestOpponentToGoal(targets);
+        this.resolveMoveOtherChoice(userId, best);
       }, botThinkDelay());
     }
+  }
+
+  /** 봇 — 본인 추방 목적지 선택. 골과 가장 가까운 셀 선호 (손실 최소). */
+  private pickBestExileForSelf(
+    free: Array<{ r: number; c: number }>,
+  ): { r: number; c: number } {
+    const gR = this.state.goalR;
+    const gC = this.state.goalC;
+    let best = free[0];
+    let bestD = Number.POSITIVE_INFINITY;
+    for (const cell of free) {
+      const d = Math.max(Math.abs(cell.r - gR), Math.abs(cell.c - gC));
+      if (d < bestD) {
+        bestD = d;
+        best = cell;
+      }
+    }
+    return best;
+  }
+
+  /** 봇 — 상대 이동 대상 선택. 골에 가장 가까운 상대를 방해 우선. */
+  private pickClosestOpponentToGoal(targets: string[]): string {
+    const gR = this.state.goalR;
+    const gC = this.state.goalC;
+    let best = targets[0];
+    let bestD = Number.POSITIVE_INFINITY;
+    for (const uid of targets) {
+      const p = this.state.players.get(uid);
+      if (!p) continue;
+      const d = Math.max(Math.abs(p.r - gR), Math.abs(p.c - gC));
+      if (d < bestD) {
+        bestD = d;
+        best = uid;
+      }
+    }
+    return best;
   }
 
   private handleChoose(userId: string, raw: unknown) {
@@ -1072,7 +1114,7 @@ export class UnknownRoom extends Room<UnknownState> {
     if (this.state.pendingChoice !== "none") return;
     const p = this.state.players.get(userId);
     if (!p || p.finished) return;
-    const dir = this.botPickDirection(p.r, p.c);
+    const dir = this.botPickDirection(p.r, p.c, userId);
     if (!dir) {
       // 유효한 방향 없음 → 그냥 패스 (턴 타임아웃 대기)
       return;
@@ -1089,41 +1131,104 @@ export class UnknownRoom extends Room<UnknownState> {
     }
   }
 
-  /** 체비셰프 거리를 줄이는 방향 선호. 막혀있으면 다른 방향 fallback. */
-  private botPickDirection(r: number, c: number): Direction | null {
+  /**
+   * 봇 방향 선택 — 고수 수준 heuristic.
+   *
+   * 각 방향에 대해 점수 계산:
+   *   +10 * (체비셰프 거리 감소량)
+   *   -100 이동 후 본인이 흰색 추방 당할 위험 (exileCount 가 임계값-1 이상이면 치명적)
+   *     exileCount 임계값 미만이면 -30 (경고 수준)
+   *   +15 상대를 흰색 칸으로 밀어넣을 수 있음 (룰 3 응용 공격)
+   *   +5  추방당하는 상대가 임계값에 가까워 페널티 유도
+   *   +8  이동 후 3-in-a-row 가 만들어져 룰 8 추가 이동 유발
+   *   -50 이동 불가 (벽/연쇄 밀기)
+   *
+   * 최고 점수 방향 중 ties 는 랜덤.
+   */
+  private botPickDirection(r: number, c: number, userId: string): Direction | null {
     const goalR = this.state.goalR;
     const goalC = this.state.goalC;
     const size = this.state.boardSize;
+    const me = this.state.players.get(userId);
+    if (!me) return null;
+    const myCube = this.cubes.get(userId);
+    if (!myCube) return null;
+    const curDist = Math.max(Math.abs(r - goalR), Math.abs(c - goalC));
+    const rule1 = this.ruleEnabled(1);
+    const rule8 = this.ruleEnabled(8);
+    const threshold = this.state.exileThreshold;
+    const myExileCount = me.exileCount;
+    const nearPenalty = rule1 && myExileCount >= threshold - 1; // 한 번 더 추방당하면 페널티
+
     const all: Direction[] = ["up", "down", "left", "right"];
-    // 거리 감소 방향 우선순위로 정렬
     const scored = all.map((d) => {
       const { dr, dc } = stepOf(d);
       const nr = r + dr;
       const nc = c + dc;
-      let score = -1;
-      if (nr >= 0 && nr < size && nc >= 0 && nc < size) {
-        const curDist = Math.max(Math.abs(r - goalR), Math.abs(c - goalC));
-        const newDist = Math.max(Math.abs(nr - goalR), Math.abs(nc - goalC));
-        score = curDist - newDist;
-        // 점유자 있으면 밀기 가능성 체크 — 약간 감점
-        const occupant = this.playerAt(nr, nc);
-        if (occupant) {
-          const pr = nr + dr;
-          const pc = nc + dc;
-          if (pr < 0 || pr >= size || pc < 0 || pc >= size) score -= 10;
-          else if (this.playerAt(pr, pc)) score -= 10;
-          else score -= 1;
+      if (nr < 0 || nr >= size || nc < 0 || nc >= size) return { d, score: -1000 };
+
+      let score = 0;
+      // (1) 거리 — 골인으로 가까워지는 양
+      const newDist = Math.max(Math.abs(nr - goalR), Math.abs(nc - goalC));
+      score += (curDist - newDist) * 10;
+
+      // (2) 점유자 처리 — push 가능성
+      const occupant = this.playerAt(nr, nc);
+      if (occupant) {
+        const pr = nr + dr;
+        const pc = nc + dc;
+        if (pr < 0 || pr >= size || pc < 0 || pc >= size) return { d, score: -1000 };
+        if (this.playerAt(pr, pc)) return { d, score: -1000 };
+        // push 결과로 상대가 흰색 칸으로 밀려나면 득점
+        const targetCell = this.cells[pr]?.[pc];
+        const pushedCube = this.cubes.get(occupant);
+        if (pushedCube) {
+          const rolledPushed = rollCube(pushedCube, d);
+          const pushedBecomesWhiteTop = rolledPushed.top === "white";
+          if (rule1 && (targetCell === "white" || pushedBecomesWhiteTop)) {
+            score += 15;
+            const pushedP = this.state.players.get(occupant);
+            if (pushedP && pushedP.exileCount >= threshold - 1) score += 5;
+          }
         }
-      } else {
-        score = -10;
       }
+
+      // (3) 본인 이동 후 큐브 top / 셀 색 → 흰색 추방 위험
+      const rolledSelf = rollCube(myCube, d);
+      const willBeOnWhite = this.cells[nr]?.[nc] === "white";
+      const willHaveWhiteTop = rolledSelf.top === "white";
+      if (rule1 && (willBeOnWhite || willHaveWhiteTop)) {
+        // 골에 도달하는 수면 추방이 건너뛰어짐 (goal 체크가 먼저)
+        const isGoalMove = nr === goalR && nc === goalC;
+        if (!isGoalMove) {
+          score += nearPenalty ? -100 : -30;
+        }
+      }
+
+      // (4) 룰 8 — 3-in-a-row 로 추가 이동 유발
+      if (rule8) {
+        const colorAtCb = (rr: number, cc: number) => this.topColorAt(rr, cc, userId);
+        const willLine = hasThreeInLine(
+          this.cells,
+          { r: nr, c: nc },
+          rolledSelf.top as CubeColor,
+          "white",
+          colorAtCb,
+        );
+        if (willLine) score += 8;
+      }
+
+      // (5) 골인! 최우선.
+      if (nr === goalR && nc === goalC) score += 1000;
+
       return { d, score };
     });
+
     scored.sort((a, b) => b.score - a.score);
-    // 최고 점수가 음수 -10 이하면 "이동 가능한 방향 없음"
-    if (scored[0].score <= -10) return null;
-    // 상위 몇 개 중 랜덤 선택 (지나친 결정론 방지)
-    const tops = scored.filter((s) => s.score === scored[0].score);
+    if (scored[0].score <= -1000) return null;
+    // 상위 tie 랜덤
+    const top = scored[0].score;
+    const tops = scored.filter((s) => s.score === top);
     return tops[Math.floor(Math.random() * tops.length)].d;
   }
 

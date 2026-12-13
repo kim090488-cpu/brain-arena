@@ -454,7 +454,16 @@ export class ArcheryRoom extends Room<ArcheryState> {
     });
   }
 
-  /** 봇 전투 시도: 최대 3회 랜덤 수식 생성 → 유효한 조합 찾으면 빈 셀 하나 claim. */
+  /**
+   * 봇 전투 시도 (고수 수준).
+   *
+   * 알고리즘:
+   *   1) revealedCards 4장 중 서로 다른 2장을 모두 조합해 +,-,*,/,^ 로 가능한 값 집합 구성.
+   *   2) 빈 셀 중 cell.value 가 해당 값에 매칭되는 후보 셀 전부 수집.
+   *   3) 랭킹: (ring 점수) desc → (같은 링 자기팀 인접 2+면 보너스 potential +3) → 타이브레이크.
+   *   4) 최고 셀 1곳에 가장 간결한 수식 1개를 제출.
+   *   5) 매칭 실패 시 pass (아무 것도 안 함).
+   */
   private botBattleAttempt(userId: string) {
     const player = this.state.players.get(userId);
     if (!player) return;
@@ -467,20 +476,90 @@ export class ArcheryRoom extends Room<ArcheryState> {
     const emptyCells = this.state.cells.filter((c) => !c.owner);
     if (emptyCells.length === 0) return;
 
-    const ops = ["+", "-", "*"];
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const a = allowedNumbers[Math.floor(Math.random() * allowedNumbers.length)];
-      const b = allowedNumbers[Math.floor(Math.random() * allowedNumbers.length)];
-      const op = ops[Math.floor(Math.random() * ops.length)];
-      const formula = `${a}${op}${b}`;
-      const v = validateFormula(formula, {
+    // (A) 모든 2-숫자 수식 열거 → 값 → 가장 간결한 formula.
+    type Candidate = { formula: string; value: bigint };
+    const valueMap = new Map<string, Candidate>();
+    const push = (val: bigint, formula: string) => {
+      const key = val.toString();
+      if (!valueMap.has(key)) valueMap.set(key, { formula, value: val });
+    };
+    const n = allowedNumbers.length;
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        if (i === j) continue;
+        const a = allowedNumbers[i];
+        const b = allowedNumbers[j];
+        const bigA = BigInt(a);
+        const bigB = BigInt(b);
+        push(bigA + bigB, `${a}+${b}`);
+        push(bigA * bigB, `${a}*${b}`);
+        push(bigA - bigB, `${a}-${b}`);
+        if (b !== 0 && bigA % bigB === 0n) push(bigA / bigB, `${a}/${b}`);
+        // 거듭제곱: a^b (작은 지수만 — 1~6 범위면 어차피 작음)
+        if (b >= 0 && b <= 6 && a >= 0 && a <= 12) {
+          let pw = 1n;
+          for (let k = 0; k < b; k++) pw *= bigA;
+          push(pw, `${a}^${b}`);
+        }
+      }
+    }
+
+    if (valueMap.size === 0) return;
+
+    // (B) 후보 셀 수집: value 매칭되는 빈 셀.
+    type Cand = {
+      cell: (typeof emptyCells)[number];
+      formula: string;
+      score: number; // ring point + bonus potential
+    };
+    const myTeam = player.side as Team;
+    const cands: Cand[] = [];
+
+    // 같은 링에서 자기팀이 가진 셀 인덱스들 (인접 보너스 potential 계산용)
+    const ownIndicesByRing = new Map<number, Set<number>>();
+    for (const c of this.state.cells) {
+      if (c.owner === myTeam) {
+        if (!ownIndicesByRing.has(c.ring)) ownIndicesByRing.set(c.ring, new Set());
+        ownIndicesByRing.get(c.ring)!.add(c.index);
+      }
+    }
+
+    for (const cell of emptyCells) {
+      const hit = valueMap.get(BigInt(cell.value).toString());
+      if (!hit) continue;
+      let score = RING_POINTS[cell.ring] ?? 1;
+      // 인접 보너스 potential: 같은 링에서 자기팀 셀이 index±1,±2 안에 2+개 있으면 +3.
+      const ringSize = [12, 10, 8, 6, 4][cell.ring] ?? 12;
+      const owned = ownIndicesByRing.get(cell.ring);
+      if (owned && owned.size > 0) {
+        let nearby = 0;
+        for (let d = -2; d <= 2; d++) {
+          if (d === 0) continue;
+          const idx = ((cell.index + d) % ringSize + ringSize) % ringSize;
+          if (owned.has(idx)) nearby += 1;
+        }
+        if (nearby >= 2) score += 3;
+      }
+      cands.push({ cell, formula: hit.formula, score });
+    }
+
+    if (cands.length === 0) return;
+    // (C) 랭킹 — 가치 높은 셀 우선. 동점 랜덤.
+    cands.sort((x, y) => {
+      if (y.score !== x.score) return y.score - x.score;
+      return Math.random() - 0.5;
+    });
+
+    // (D) 최고 후보 제출. validateFormula 로 최종 확인 (useAllFour 옵션 충족 보장).
+    for (const cand of cands) {
+      const v = validateFormula(cand.formula, {
         allowedNumbers,
         requireAllNumbersUsed: this.state.useAllFour,
       });
       if (!v.ok) continue;
       if (!v.value.isInteger()) continue;
-      const targetCell = emptyCells.find((c) => BigInt(c.value) === v.value.n);
-      if (!targetCell) continue;
+      if (v.value.n !== BigInt(cand.cell.value)) continue;
+      const targetCell = cand.cell;
       if (targetCell.owner) continue;
 
       // claim
@@ -540,7 +619,7 @@ export class ArcheryRoom extends Room<ArcheryState> {
       }
       return;
     }
-    // 모두 실패했으면 그냥 pass
+    // 매칭 실패 → pass
   }
 
   private endRound() {

@@ -386,9 +386,25 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
   }
 
   /**
-   * 봇 heuristic (흑과 백):
-   *   - 선: 남은 타일 중 중간값(3~5) 우선 — 색/숫자 모두 중앙 선호
-   *   - 후: 선 색을 보고 동일 색 중 큰 수 선택 (이기려 함). 불가하면 상대 색 중 작은 수 (버리기)
+   * 봇 heuristic (흑과 백) — 고수 수준.
+   *
+   * 공개 정보:
+   *   - 상대/나의 남은 흑·백 타일 수 (player.blackLeft/whiteLeft)
+   *   - 현재 점수, 남은 라운드 수
+   *   - 선(leader) 색 (후 차례일 때)
+   *
+   * 선(leader) 전략:
+   *   1) 큰 점수 우위 → 리스크 최소: 흑(짝수) 중 가장 큰 타일
+   *   2) 점수 뒤짐 → 공격: 상대 흑이 부족하면 큰 흑, 상대 백이 부족하면 큰 백.
+   *      그 외엔 큰 흑 (흑이 수량 많음)
+   *   3) 균형 → 중간값 (3~5) 선호
+   *
+   * 후(follower) 전략:
+   *   - 선 색이 알려짐. 상대의 그 색 타일 남은 수를 보고 상대가 낸 숫자를 추정.
+   *     상대의 해당 색 남은 수 <= 2 → 상대가 큰 수 (6+) 를 냈을 확률 高.
+   *     그 외 → 중간값 (3~5).
+   *   - 상대 색 추정치를 이길 수 있으면 → 같은 색 큰 수.
+   *   - 이길 수 없으면 → 다른 색 가장 작은 수 (버리기).
    */
   private botSubmit(side: Side) {
     if (this.state.phase !== "playing") return;
@@ -397,26 +413,140 @@ export class BlackWhiteRoom extends Room<BlackWhiteState> {
     const remaining = ALL_TILES.filter((t) => !used.has(t));
     if (remaining.length === 0) return;
 
+    const myUid = this.playerOrder[side === "a" ? 0 : 1];
+    const oppUid = this.playerOrder[side === "a" ? 1 : 0];
+    const me = this.state.players.get(myUid);
+    const opp = this.state.players.get(oppUid);
+    const myScore = me?.score ?? 0;
+    const oppScore = opp?.score ?? 0;
+    const oppBlackLeft = opp?.blackLeft ?? 0;
+    const oppWhiteLeft = opp?.whiteLeft ?? 0;
+    const remainingRounds = Math.max(0, this.state.totalRounds - this.state.currentRound + 1);
+    const lead = myScore - oppScore;
+
     const isLeader = side === this.state.leaderSide;
     let pick: Tile;
+
     if (isLeader) {
-      // 중간값 선호: 거리 |t - 4| 작은 쪽
-      const sorted = [...remaining].sort((a, b) => Math.abs(a - 4) - Math.abs(b - 4));
-      pick = sorted[0];
+      pick = this.pickLeaderTile(remaining, lead, remainingRounds, oppBlackLeft, oppWhiteLeft);
     } else {
       const leaderColor = this.state.leaderColor as "black" | "white" | "";
-      const sameColor = remaining.filter((t) => colorOf(t) === leaderColor);
-      if (sameColor.length > 0) {
-        // 선 색과 같은 색 중 가장 큰 수 (이기려 함)
-        sameColor.sort((a, b) => b - a);
-        pick = sameColor[0];
-      } else {
-        // 다른 색만 남음 → 작은 수 (버리기)
-        const other = [...remaining].sort((a, b) => a - b);
-        pick = other[0];
-      }
+      pick = this.pickFollowerTile(
+        remaining,
+        leaderColor,
+        oppBlackLeft,
+        oppWhiteLeft,
+        lead,
+      );
     }
     this.applyPending(side, pick, true);
+  }
+
+  /** 선(leader) 타일 선택 — 점수 상황 + 상대 색 재고 기반. */
+  private pickLeaderTile(
+    remaining: Tile[],
+    lead: number,
+    remainingRounds: number,
+    oppBlackLeft: number,
+    oppWhiteLeft: number,
+  ): Tile {
+    const blacks = remaining.filter((t) => colorOf(t) === "black");
+    const whites = remaining.filter((t) => colorOf(t) === "white");
+
+    // (1) 압도적 우위 → 안정적으로 흑(짝수) 중 큰 수. 지더라도 1점 차이라 안전.
+    //     남은 라운드 수보다 큰 점수 리드라면 "비겨도 이김".
+    if (lead > remainingRounds && blacks.length > 0) {
+      blacks.sort((a, b) => b - a);
+      return blacks[0];
+    }
+
+    // (2) 뒤지는 경우 — 공격적으로 상대 "약점 색" 큰 수.
+    if (lead < 0) {
+      // 상대 흑이 적다면 흑 큰 수 승률↑
+      if (oppBlackLeft <= 1 && blacks.length > 0) {
+        blacks.sort((a, b) => b - a);
+        return blacks[0];
+      }
+      // 상대 백이 적다면 백 큰 수
+      if (oppWhiteLeft <= 1 && whites.length > 0) {
+        whites.sort((a, b) => b - a);
+        return whites[0];
+      }
+      // 일반 뒤짐 → 큰 흑(이길 확률 높음)
+      if (blacks.length > 0) {
+        blacks.sort((a, b) => b - a);
+        return blacks[0];
+      }
+      if (whites.length > 0) {
+        whites.sort((a, b) => b - a);
+        return whites[0];
+      }
+    }
+
+    // (3) 균형 — 중앙값 선호. 상대 재고가 균형이면 4 근처를 내서 정보 노출 최소화.
+    const sorted = [...remaining].sort((a, b) => {
+      const da = Math.abs(a - 4);
+      const db = Math.abs(b - 4);
+      if (da !== db) return da - db;
+      // 동률이면 흑 우선 (수량이 많아 다음 라운드에도 선택지 多)
+      return (colorOf(a) === "black" ? 0 : 1) - (colorOf(b) === "black" ? 0 : 1);
+    });
+    return sorted[0];
+  }
+
+  /** 후(follower) 타일 선택 — 선 색 + 상대 재고 기반 추정. */
+  private pickFollowerTile(
+    remaining: Tile[],
+    leaderColor: "black" | "white" | "",
+    oppBlackLeft: number,
+    oppWhiteLeft: number,
+    lead: number,
+  ): Tile {
+    if (leaderColor === "") {
+      // 색 미확정 — 안전 폴백 (중간값)
+      const sorted = [...remaining].sort((a, b) => Math.abs(a - 4) - Math.abs(b - 4));
+      return sorted[0];
+    }
+
+    // 상대가 낸 색의 그의 남은 재고 (지금 그 색 1개 더 소비됨 — public 에선 이미 감소 반영)
+    const oppLeftOfColor = leaderColor === "black" ? oppBlackLeft : oppWhiteLeft;
+    // 재고 적음 → 상대는 큰 수를 썼을 가능성 ↑ (아껴둔 "에이스")
+    //   black: {0,2,4,6,8} 최고=8. white: {1,3,5,7} 최고=7.
+    //   oppLeftOfColor <= 1 → 6/7/8 중 하나를 썼다고 보수 추정.
+    //   <= 2 → 중~상단 (4/5 이상).
+    //   그 외 → 중앙값 (2~4).
+    const guessedOpponent: number =
+      oppLeftOfColor <= 1
+        ? leaderColor === "black" ? 8 : 7
+        : oppLeftOfColor <= 2
+          ? leaderColor === "black" ? 6 : 5
+          : leaderColor === "black" ? 4 : 3;
+
+    const sameColor = remaining.filter((t) => colorOf(t) === leaderColor);
+    const otherColor = remaining.filter((t) => colorOf(t) !== leaderColor);
+
+    // 같은 색 중 guess 초과하는 수 → 가장 작은 걸 쓰면 자원 아낌 (이기되 최소 소비)
+    const winners = sameColor.filter((t) => t > guessedOpponent);
+    if (winners.length > 0) {
+      winners.sort((a, b) => a - b);
+      return winners[0];
+    }
+
+    // guess 를 못 이길 것 같음 → "버릴" 선택.
+    //   다른 색 중 가장 작은 수. (다음 라운드를 위해 큰 수 보존)
+    if (otherColor.length > 0) {
+      otherColor.sort((a, b) => a - b);
+      // 단, 점수가 크게 뒤진 경우엔 포기할 수 없으므로 같은 색 최대 수로 베팅 (bluff)
+      if (lead < -1 && sameColor.length > 0) {
+        sameColor.sort((a, b) => b - a);
+        return sameColor[0];
+      }
+      return otherColor[0];
+    }
+
+    // 같은 색만 남음 — 작은 수로 최소 손실
+    sameColor.sort((a, b) => a - b);
+    return sameColor[0];
   }
 
   private resolveRound() {

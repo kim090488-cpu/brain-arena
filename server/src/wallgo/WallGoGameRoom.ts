@@ -211,7 +211,7 @@ export class WallGoGameRoom extends Room<WallGoState> {
     }, botThinkDelay());
   }
 
-  /** 봇 턴 액션: 셋업이면 랜덤 배치 + advance, 플레이면 랜덤 이동 + 랜덤 벽 + advance. */
+  /** 봇 턴 액션: 셋업이면 랜덤 배치 + advance, 플레이면 스마트 이동 + 스마트 벽 + advance. */
   private performBotTurn() {
     if (this.state.phase === "setup") {
       this.autoPlaceRandom();
@@ -221,8 +221,12 @@ export class WallGoGameRoom extends Room<WallGoState> {
     if (this.state.phase !== "playing") return;
 
     if (!this.state.movedThisTurn) {
-      const did = this.autoMoveRandom();
-      if (!did) this.state.movedThisTurn = true;
+      const did = this.botPickMove();
+      if (!did) {
+        // smart 이동이 불가하면 폴백으로 랜덤.
+        const didRand = this.autoMoveRandom();
+        if (!didRand) this.state.movedThisTurn = true;
+      }
     }
     this.botPickAndPlaceWall();
     this.advancePlayTurn();
@@ -230,8 +234,121 @@ export class WallGoGameRoom extends Room<WallGoState> {
   }
 
   /**
-   * 봇 전용 벽 설치. 자기 말 주변 4방향 경계를 우선 후보로 삼아 영역 보호.
-   * 유효 후보가 없으면 폴백으로 보드 전체 랜덤.
+   * 봇 전용 이동 선택.
+   * 각 (내 말, 도달 가능 셀) 조합을 시뮬레이션하여 territory score 를 계산하고
+   * 자기 영역 점수를 최대화하는 (자기 영역 +1, 적 영역 -0.5) 수를 선택.
+   */
+  private botPickMove(): boolean {
+    const idx = this.state.currentPlayerIndex;
+    const myPieces = this.state.pieces.filter(
+      (p) => p.playerIndex === idx && p.r >= 0 && p.c >= 0,
+    );
+    if (myPieces.length === 0) return false;
+
+    let bestScore = Number.NEGATIVE_INFINITY;
+    let best: { piece: WallGoPieceState; to: { r: number; c: number } } | null = null;
+
+    for (const piece of myPieces) {
+      const occupied = this.occupiedSetExcluding(piece.id);
+      const reach = reachableCells(
+        this.state.boardSize,
+        this.wallsSet,
+        occupied,
+        { r: piece.r, c: piece.c },
+        this.specOf(piece.kind),
+      );
+      for (const to of reach) {
+        const score = this.simulateMoveScore(piece, to);
+        if (score > bestScore) {
+          bestScore = score;
+          best = { piece, to };
+        }
+      }
+    }
+    if (!best) return false;
+
+    const { piece, to } = best;
+    const userId = this.playerOrder[idx];
+    this.state.lastFromR = piece.r;
+    this.state.lastFromC = piece.c;
+    piece.r = to.r;
+    piece.c = to.c;
+    this.state.lastToR = to.r;
+    this.state.lastToC = to.c;
+    this.state.movedThisTurn = true;
+    void this.logMove(userId, "move", {
+      piece_id: piece.id,
+      kind: piece.kind,
+      from: [this.state.lastFromR, this.state.lastFromC],
+      to: [to.r, to.c],
+      auto: true,
+      bot: true,
+    });
+    return true;
+  }
+
+  /**
+   * 말을 to 로 옮긴 가상의 상태에서 territory heuristic 점수.
+   * 자기 영역 +1 per cell, 혼합 영역 중 적이 유일 소유자인 영역 -0.5 per cell.
+   */
+  private simulateMoveScore(piece: WallGoPieceState, to: { r: number; c: number }): number {
+    const myIdx = piece.playerIndex;
+    // 가상 piecesAtCell 구성: 이 말만 to 로 옮기고 나머지는 그대로.
+    const m = new Map<string, number>();
+    for (const p of this.state.pieces) {
+      if (p.r < 0 || p.c < 0) continue;
+      if (p.id === piece.id) continue;
+      m.set(cellKey(p.r, p.c), p.playerIndex);
+    }
+    m.set(cellKey(to.r, to.c), myIdx);
+    const regions = computeRegions(this.state.boardSize, this.wallsSet, m);
+    let score = 0;
+    for (const r of regions) {
+      if (r.owners.size !== 1) continue;
+      const [owner] = r.owners;
+      if (owner === myIdx) score += r.cells.length;
+      else score -= 0.5 * r.cells.length;
+    }
+    return score;
+  }
+
+  /** regions 중 idx 가 유일 소유자인 영역의 cell 합. */
+  private scoreForIndex(
+    regions: ReadonlyArray<{ cells: { r: number; c: number }[]; owners: Set<number> }>,
+    idx: number,
+  ): number {
+    let s = 0;
+    for (const r of regions) {
+      if (r.owners.size !== 1) continue;
+      const [owner] = r.owners;
+      if (owner === idx) s += r.cells.length;
+    }
+    return s;
+  }
+
+  /** regions 중 idx 가 아닌 모든 다른 플레이어의 단색 영역 최고 점수. */
+  private maxOtherScore(
+    regions: ReadonlyArray<{ cells: { r: number; c: number }[]; owners: Set<number> }>,
+    idx: number,
+  ): number {
+    const map = new Map<number, number>();
+    for (const r of regions) {
+      if (r.owners.size !== 1) continue;
+      const [owner] = r.owners;
+      if (owner === idx) continue;
+      map.set(owner, (map.get(owner) ?? 0) + r.cells.length);
+    }
+    let max = 0;
+    for (const v of map.values()) if (v > max) max = v;
+    return max;
+  }
+
+  /**
+   * 봇 전용 벽 설치 — territory delta 최대화.
+   *   1) 자기 말 주변 4방향 경계를 우선 후보로.
+   *   2) 각 후보 벽을 가상으로 쳤을 때 computeRegions → 자기 단색 영역 cells 합이 최대화되는 벽 선택.
+   *      (혼합 영역을 분리해 적을 자르는 벽도 자동으로 선호됨)
+   *   3) 후보가 없으면 보드 전체 랜덤 폴백.
    */
   private botPickAndPlaceWall() {
     const idx = this.state.currentPlayerIndex;
@@ -243,14 +360,13 @@ export class WallGoGameRoom extends Room<WallGoState> {
     const candidates: Array<{ orient: Orient; r: number; c: number }> = [];
     for (const piece of myPieces) {
       const { r, c } = piece;
-      // 셀 (r,c) 를 둘러싼 4개 경계 벽 좌표
       if (r > 0) candidates.push({ orient: "h", r: r - 1, c });               // 위
       if (r < size - 1) candidates.push({ orient: "h", r, c });               // 아래
       if (c > 0) candidates.push({ orient: "v", r, c: c - 1 });               // 왼쪽
       if (c < size - 1) candidates.push({ orient: "v", r, c });               // 오른쪽
     }
 
-    // 유효한 벽만 남기고 중복 제거
+    // 유효 후보 + 중복 제거
     const seen = new Set<string>();
     const valid: Array<{ orient: Orient; r: number; c: number }> = [];
     for (const w of candidates) {
@@ -261,10 +377,29 @@ export class WallGoGameRoom extends Room<WallGoState> {
       valid.push(w);
     }
 
-    const picked =
-      valid.length > 0
-        ? valid[Math.floor(Math.random() * valid.length)]
-        : pickRandomWall(size, this.wallsSet);
+    const pieceMap = this.piecesAtCellMap();
+    const baseScore = this.scoreForIndex(
+      computeRegions(size, this.wallsSet, pieceMap),
+      idx,
+    );
+
+    let picked: { orient: Orient; r: number; c: number } | null = null;
+    let bestDelta = Number.NEGATIVE_INFINITY;
+    for (const w of valid) {
+      const tryWalls = new Set(this.wallsSet);
+      tryWalls.add(wallKey(w.orient, w.r, w.c));
+      const regions = computeRegions(size, tryWalls, pieceMap);
+      const myScore = this.scoreForIndex(regions, idx);
+      const oppMax = this.maxOtherScore(regions, idx);
+      // 자기 영역 변화 - 상대 최고 영역 가중치 (상대를 자르는 벽 선호).
+      const delta = myScore - baseScore - 0.5 * oppMax;
+      if (delta > bestDelta) {
+        bestDelta = delta;
+        picked = w;
+      }
+    }
+
+    if (!picked) picked = pickRandomWall(size, this.wallsSet);
     if (!picked) return;
 
     this.placeWall(picked.orient, picked.r, picked.c, idx);
